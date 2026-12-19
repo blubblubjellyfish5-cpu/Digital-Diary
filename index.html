@@ -535,6 +535,71 @@ select.form-input:focus{border-color:var(--accent4);outline:none;}
 #photo-viewer{display:none;position:fixed;inset:0;z-index:9997;background:rgba(0,0,0,.92);align-items:center;justify-content:center;padding:18px;}
 #photo-viewer.active{display:flex;}
 #photo-viewer img{max-width:100%;max-height:100%;border-radius:12px;}
+
+/* ===== Instagram inbox layout fix: only messages scroll ===== */
+html,body{overflow-x:hidden;max-width:100%;}
+body.chat-open{overflow:hidden;position:fixed;inset:0;width:100%;}
+body.chat-open .main-content{overflow:hidden;}
+#page-chat.active{display:flex;flex-direction:column;}
+#page-chat .page-header{flex-shrink:0;}
+.chat-container{display:flex;flex-direction:column;height:min(720px,calc(100dvh - 170px));max-height:none;overflow:hidden;min-width:0;}
+.ig-chat-header{flex-shrink:0;background:#fff;border-bottom:1px solid #dbdbdb;padding:10px 16px;}
+[data-theme="dark"] .ig-chat-header{background:#000;border-bottom-color:#262626;}
+.ig-back-btn{display:none;background:none;border:none;font-size:26px;line-height:1;color:var(--text);cursor:pointer;padding:4px 2px;flex-shrink:0;}
+.ig-chat-header .avatar{width:38px;height:38px;font-size:15px;}
+.ig-chat-name{font-size:15px;color:#000;}
+[data-theme="dark"] .ig-chat-name{color:#fff;}
+.ig-chat-sub{font-size:11px;color:#737373;}
+.ig-call-btn{width:40px;height:40px;background:none;color:#000;font-size:21px;}
+[data-theme="dark"] .ig-call-btn{color:#fff;}
+.chat-messages{flex:1;min-height:0;overflow-y:auto;overflow-x:hidden;overscroll-behavior:contain;-webkit-overflow-scrolling:touch;background:#fff;padding:14px 14px 10px;scrollbar-width:none;}
+.chat-messages::-webkit-scrollbar{display:none;}
+[data-theme="dark"] .chat-messages{background:#000;}
+.chat-msg,.chat-msg-wrap{min-width:0;max-width:100%;}
+.chat-bubble{max-width:min(72%,520px);min-width:0;background:#efefef;color:#000;border-radius:22px;padding:8px 14px;box-shadow:none;}
+[data-theme="dark"] .chat-bubble{background:#262626;color:#fff;}
+.chat-msg.own .chat-bubble{background:linear-gradient(135deg,#a98fd6,#e8837a 55%,#f2bd85);color:#fff;}
+.chat-msg.last:not(.own) .chat-bubble{border-bottom-left-radius:22px;}
+.chat-msg.own.last .chat-bubble{border-bottom-right-radius:22px;}
+.chat-bubble .msg-author{display:none;}
+.chat-bubble .msg-text{font-size:14.5px;line-height:1.4;overflow-wrap:anywhere;word-break:break-word;}
+.chat-bubble .msg-time{font-size:10px;color:#8e8e8e;}
+.chat-msg.own .chat-bubble .msg-time{color:rgba(255,255,255,.75);}
+.msg-photo{max-width:min(240px,100%);height:auto;}
+.msg-quote{max-width:100%;}
+.chat-date-divider span{background:none;color:#8e8e8e;font-size:11px;font-weight:500;}
+.chat-input-wrap{flex-shrink:0;background:#fff;padding:8px 12px calc(8px + env(safe-area-inset-bottom));}
+[data-theme="dark"] .chat-input-wrap{background:#000;}
+.chat-input-row{gap:8px;border:1px solid #dbdbdb;border-radius:99px;padding:4px 6px 4px 14px;background:#fff;}
+[data-theme="dark"] .chat-input-row{border-color:#363636;background:#000;}
+.chat-input-row input{flex:1;min-width:0;border:none;background:transparent;padding:9px 2px;font-size:16px;color:#000;}
+[data-theme="dark"] .chat-input-row input{color:#fff;}
+.chat-input-row input:focus{border:none;outline:none;}
+.chat-attach-btn{width:36px;height:36px;border:none;background:transparent;font-size:19px;}
+.chat-send-btn{border:none;background:none;color:#0095f6;font-weight:700;font-size:14px;cursor:pointer;padding:8px 10px;flex-shrink:0;}
+.reply-preview{flex-shrink:0;}
+.reaction-bar{position:fixed;z-index:9996;display:none;gap:2px;background:#fff;border:1px solid #dbdbdb;border-radius:99px;padding:6px 10px;box-shadow:0 8px 30px rgba(0,0,0,.18);}
+[data-theme="dark"] .reaction-bar{background:#262626;border-color:#363636;}
+.reaction-bar.open{display:flex;animation:reactionPop .15s ease-out;}
+@keyframes reactionPop{from{transform:scale(.8);opacity:0}to{transform:scale(1);opacity:1}}
+.reaction-bar button{background:none;border:none;font-size:26px;cursor:pointer;padding:2px 4px;border-radius:50%;line-height:1;}
+.reaction-bar button:hover{transform:scale(1.25);}
+.reaction-bar button.active{background:rgba(0,149,246,.15);}
+.chat-bubble{-webkit-user-select:none;user-select:none;-webkit-touch-callout:none;}
+@media(max-width:768px){
+  body.chat-open .mobile-nav{display:none !important;}
+  #page-chat.active{position:fixed;inset:0;height:100dvh;z-index:600;background:#fff;}
+  [data-theme="dark"] #page-chat.active{background:#000;}
+  #page-chat .page-header{display:none;}
+  .ig-back-btn{display:block;}
+  .chat-container{flex:1;height:auto;min-height:0;border:none;border-radius:0;box-shadow:none;backdrop-filter:none;}
+}
+
+/* ===== Chat fills full available area (tablet/desktop) ===== */
+body.chat-open .main-content{max-width:none;padding:0;height:100dvh;display:flex;flex-direction:column;min-width:0;flex:1;}
+body.chat-open #page-chat.active{flex:1;min-height:0;height:100%;width:100%;}
+body.chat-open #page-chat .page-header{display:none;}
+body.chat-open .chat-container{flex:1;height:auto;min-height:0;width:100%;max-width:none;border:none;border-radius:0;box-shadow:none;backdrop-filter:none;}
 </style>
 </head>
 <body>
@@ -694,8 +759,9 @@ select.form-input:focus{border-color:var(--accent4);outline:none;}
         </div>
         <div class="card chat-container" style="padding:0;position:relative;">
           <div class="ig-chat-header">
+            <button class="ig-back-btn" onclick="showPage('home')" aria-label="Back">‹</button>
             <div class="avatar" id="ig-chat-avatar">?</div>
-            <div><div class="ig-chat-name" id="ig-chat-name">Chat</div><div class="ig-chat-sub">Diary chat</div></div>
+            <div><div class="ig-chat-name" id="ig-chat-name">Chat</div><div class="ig-chat-sub">Diary</div></div>
             <button class="ig-call-btn" id="ig-call-btn" onclick="startDiaryCall()" title="Voice call">📞</button>
           </div>
           <!-- Select mode action bar -->
@@ -710,12 +776,12 @@ select.form-input:focus{border-color:var(--accent4);outline:none;}
             <div class="empty"><div class="icon">💬</div><p>Start the conversation!</p></div>
           </div>
           <div class="reply-preview" id="reply-preview"><span>↩</span><span class="rp-text" id="reply-preview-text"></span><button onclick="cancelReply()">✕</button></div>
-          <div style="padding:12px 16px;border-top:1px solid var(--card-border);">
+          <div class="chat-input-wrap">
             <div class="chat-input-row">
-              <button class="chat-attach-btn" onclick="document.getElementById('chat-photo-input').click()" title="Photo bhejo">🖼️</button>
+              <button class="chat-attach-btn" onclick="document.getElementById('chat-photo-input').click()" title="Send photo">🖼️</button>
               <input type="file" id="chat-photo-input" accept="image/*" style="display:none" onchange="sendPhotoMessage(this)"/>
               <input type="text" id="chat-input" placeholder="Message..." onkeydown="if(event.key==='Enter')sendMessage()"/>
-              <button class="btn btn-primary" onclick="sendMessage()">Send</button>
+              <button class="chat-send-btn" onclick="sendMessage()">Send</button>
             </div>
           </div>
         </div>
@@ -1991,7 +2057,7 @@ async function renderChat() {
     const menuHTML = `
       <button class="chat-msg-menu-btn" onclick="toggleChatMsgMenu(event,'menu-${m.id}')">⋮</button>
       <div class="chat-msg-dropdown" id="menu-${m.id}">
-        <button class="chat-msg-dropdown-item" onclick="closeChatMsgMenu('menu-${m.id}');toggleReaction('${m.id}')">❤️ React</button>
+        <button class="chat-msg-dropdown-item" onclick="closeChatMsgMenu('menu-${m.id}');openReactionBar('${m.id}')">😊 React</button>
         <button class="chat-msg-dropdown-item" onclick="closeChatMsgMenu('menu-${m.id}');startReply('${m.id}')">↩ Reply</button>
         ${isOwn ? (!chatSelectMode ? `<button class="chat-msg-dropdown-item" onclick="enterSelectAndCheck('${m.id}')">☑ Select</button>` : `<button class="chat-msg-dropdown-item" onclick="checkMsgFromMenu('${m.id}')">☑ Select this</button>`) : ''}
         ${isOwn ? `<button class="chat-msg-dropdown-item danger" onclick="closeChatMsgMenu('menu-${m.id}');confirmDeleteSingleMessage('${m.id}')">🗑️ Delete</button>` : ''}
@@ -2002,7 +2068,7 @@ async function renderChat() {
       <div class="chat-msg-wrap">
         ${isOwn && chatSelectMode ? checkboxHTML : ''}
         <div class="avatar" id="chat-avatar-${m.id}" style="width:30px;height:30px;font-size:12px;flex-shrink:0;">${m.author[0].toUpperCase()}</div>
-        <div class="chat-bubble" style="${selectedHighlight}" ondblclick="toggleReaction('${m.id}')" title="Double-tap = ❤️">
+        <div class="chat-bubble" data-msg-id="${m.id}" style="${selectedHighlight}" ondblclick="openReactionBar('${m.id}', this)" title="Double-tap to react">
           ${!isOwn && isGroupStart ? `<div class="msg-author">${esc(m.author)}</div>` : ''}
           ${quoteHTML(m)}
           ${m.image_path ? `<img class="msg-photo" src="${chatPhotoUrl(m.image_path)}" alt="photo" loading="lazy" onclick="viewChatPhoto('${m.image_path}')"/>` : ''}
@@ -2144,7 +2210,7 @@ async function sendMessage() {
     // SQL setup not run yet: send as a normal message instead of failing.
     delete row.reply_to;
     ({ data, error } = await sb.from('chat_messages').insert(row).select().maybeSingle());
-    if (!error) toast('Reply ke liye pehle SQL setup chalana hoga, message normal bhej diya', '');
+    if (!error) toast('Reply needs the SQL setup first. Message sent normally.', '');
   }
   if (error) { console.error(error); toast('Failed to send', 'error'); input.value = message; return; }
   cancelReply();
@@ -2434,6 +2500,7 @@ function deleteCurrentMail() {
 
 // ===================== NAVIGATION =====================
 function showPage(name) {
+  document.body.classList.toggle('chat-open', name === 'chat');
   document.querySelectorAll('.page').forEach(p => p.classList.remove('active'));
   document.querySelectorAll('.nav-item').forEach(n => n.classList.remove('active'));
   document.querySelectorAll('.mobile-nav-item').forEach(n => n.classList.remove('active'));
@@ -2533,8 +2600,8 @@ function chatDateLabel(d) {
   const today = chatDateKey(new Date());
   const yest = chatDateKey(new Date(Date.now() - 86400000));
   const k = chatDateKey(d);
-  if (k === today) return 'Aaj';
-  if (k === yest) return 'Kal';
+  if (k === today) return 'Today';
+  if (k === yest) return 'Yesterday';
   return new Date(d).toLocaleDateString('en-IN', { day: 'numeric', month: 'short', year: 'numeric' });
 }
 function chatTimeLabel(d) {
@@ -2543,7 +2610,7 @@ function chatTimeLabel(d) {
 function quoteHTML(m) {
   if (!m.reply_to) return '';
   const q = allChat.find(x => String(x.id) === String(m.reply_to));
-  if (!q) return '<div class="msg-quote">↩ purana message</div>';
+  if (!q) return '<div class="msg-quote">↩ Original message</div>';
   const txt = q.image_path && !q.message ? '🖼️ Photo' : (q.message || '');
   return `<div class="msg-quote">↩ <b>${esc(q.author)}</b>: ${esc(txt.slice(0, 80))}</div>`;
 }
@@ -2555,15 +2622,57 @@ function viewChatPhoto(path) {
   document.getElementById('photo-viewer-img').src = chatPhotoUrl(path);
   document.getElementById('photo-viewer').classList.add('active');
 }
-async function toggleReaction(msgId) {
+async function setReaction(msgId, emoji) {
   const m = allChat.find(x => String(x.id) === String(msgId));
   if (!m) return;
-  const next = m.reaction ? null : '❤️';
+  const next = (m.reaction === emoji) ? null : emoji;
   const { error } = await sb.from('chat_messages').update({ reaction: next }).eq('id', m.id);
-  if (error) { toast('Reaction ke liye pehle SQL setup chalana hoga', 'error'); return; }
+  if (error) { toast('Reactions need the SQL setup first.', 'error'); return; }
   m.reaction = next;
   renderChat();
 }
+async function toggleReaction(msgId) { openReactionBar(msgId); }
+const REACTION_EMOJIS = ['❤️','😂','😮','😢','😡','👍'];
+let reactionTargetId = null;
+function openReactionBar(msgId, anchorEl) {
+  const m = allChat.find(x => String(x.id) === String(msgId));
+  if (!m) return;
+  reactionTargetId = msgId;
+  const bar = document.getElementById('reaction-bar');
+  bar.innerHTML = REACTION_EMOJIS.map(e =>
+    `<button class="${m.reaction === e ? 'active' : ''}" onclick="pickReaction('${e}')" aria-label="React ${e}">${e}</button>`).join('');
+  bar.classList.add('open');
+  const bubble = anchorEl || document.querySelector(`#chat-msg-${msgId} .chat-bubble`);
+  const r = bubble ? bubble.getBoundingClientRect() : { top: 200, left: 40, width: 200 };
+  const bw = 280;
+  bar.style.top = Math.max(8, r.top - 58) + 'px';
+  bar.style.left = Math.min(Math.max(8, r.left + r.width / 2 - bw / 2), window.innerWidth - bw - 8) + 'px';
+}
+function closeReactionBar() {
+  document.getElementById('reaction-bar')?.classList.remove('open');
+  reactionTargetId = null;
+}
+async function pickReaction(emoji) {
+  const id = reactionTargetId;
+  closeReactionBar();
+  if (id) await setReaction(id, emoji);
+}
+document.addEventListener('click', (e) => {
+  const bar = document.getElementById('reaction-bar');
+  if (bar && bar.classList.contains('open') && !bar.contains(e.target)) closeReactionBar();
+});
+// Long-press a bubble to open the reaction bar (Instagram style)
+let longPressTimer = null;
+document.addEventListener('touchstart', (e) => {
+  const bubble = e.target.closest('.chat-bubble[data-msg-id]');
+  if (!bubble) return;
+  longPressTimer = setTimeout(() => {
+    if (navigator.vibrate) navigator.vibrate(30);
+    openReactionBar(bubble.dataset.msgId, bubble);
+  }, 450);
+}, { passive: true });
+['touchend','touchmove','touchcancel'].forEach(ev =>
+  document.addEventListener(ev, () => clearTimeout(longPressTimer), { passive: true }));
 function startReply(msgId) {
   const m = allChat.find(x => String(x.id) === String(msgId));
   if (!m) return;
@@ -2592,19 +2701,19 @@ async function sendPhotoMessage(input) {
   const file = input.files && input.files[0];
   input.value = '';
   if (!file) return;
-  toast('Photo chhoti karke bhej raha hu...', '');
+  toast('Compressing and sending photo...', '');
   try {
     const blob = await compressPhoto(file);
     const path = currentUser.username + '/' + Date.now() + '.jpg';
     const { error: upErr } = await sb.storage.from('chat-photos').upload(path, blob, { contentType: 'image/jpeg' });
-    if (upErr) { toast('Photo ke liye pehle SQL setup chalana hoga', 'error'); return; }
+    if (upErr) { toast('Photos need the SQL setup first.', 'error'); return; }
     const caption = document.getElementById('chat-input').value.trim();
     const row = { author: currentUser.username, message: caption, image_path: path, created_at: new Date().toISOString() };
     if (replyingTo) row.reply_to = replyingTo.id;
     const { data, error } = await sb.from('chat_messages').insert(row).select().maybeSingle();
     if (error) {
       try { await sb.storage.from('chat-photos').remove([path]); } catch(e) {}
-      toast('Photo ke liye pehle SQL setup chalana hoga', 'error');
+      toast('Photos need the SQL setup first.', 'error');
       return;
     }
     document.getElementById('chat-input').value = '';
@@ -2612,7 +2721,7 @@ async function sendPhotoMessage(input) {
     if (data && !allChat.some(m => m.id === data.id)) allChat.push(data);
     renderChat();
     await updateLastActiveDB();
-  } catch(e) { console.error(e); toast('Photo nahi gayi, dobara try karo', 'error'); }
+  } catch(e) { console.error(e); toast('Photo could not be sent. Please try again.', 'error'); }
 }
 
 // ---------- Voice call (PeerJS / WebRTC, no PIN: identity from login) ----------
@@ -2639,7 +2748,7 @@ async function setupDiaryCall() {
   diaryPeer.on('connection', conn => { dataConn = conn; wireDataConn(conn); });
   diaryPeer.on('error', err => {
     if (err.type === 'peer-unavailable' && callState === 'calling') {
-      toast('Dusra banda abhi diary me nahi hai. Page khula rakhne bolo.', 'error');
+      toast('The other person is not in the diary right now.', 'error');
       resetCallUI('idle');
     }
   });
@@ -2652,10 +2761,10 @@ function wireDataConn(conn) {
       document.getElementById('call-remote-muted').style.display = msg.muted ? 'block' : 'none';
       document.getElementById('call-mini-muted').style.display = msg.muted ? 'inline' : 'none';
     } else if (msg.type === 'declined') {
-      toast('Call cut kar di gayi', '');
+      toast('Call declined', '');
       resetCallUI('idle');
     } else if (msg.type === 'ended') {
-      toast('Call khatam ho gayi', '');
+      toast('Call ended', '');
       resetCallUI('idle');
     }
   });
@@ -2689,21 +2798,21 @@ function setCallButtons(mode) { // ringing | calling | connected
 }
 async function startDiaryCall() {
   if (callState !== 'idle') return;
-  if (!diaryPeerReady) { toast('Call taiyaar ho rahi hai, ek pal ruko', ''); setupDiaryCall(); return; }
-  try { await getCallMic(); } catch(e) { toast('Microphone Allow karo, bina uske call nahi hogi', 'error'); return; }
+  if (!diaryPeerReady) { toast('Call is getting ready, one moment...', ''); setupDiaryCall(); return; }
+  try { await getCallMic(); } catch(e) { toast('Please allow microphone access to make a call.', 'error'); return; }
   callState = 'calling';
-  showCallOverlay('Call ja rahi hai...');
+  showCallOverlay('Calling...');
   setCallButtons('calling');
   sendCallSignal('ringing');
   mediaCall = diaryPeer.call(otherPeerId, callStream);
-  if (!mediaCall) { toast('Call nahi lagi, dobara try karo', 'error'); resetCallUI('idle'); return; }
+  if (!mediaCall) { toast('Call could not connect. Please try again.', 'error'); resetCallUI('idle'); return; }
   wireMediaCall(mediaCall);
 }
 function onIncomingCall(call) {
   if (callState !== 'idle') { try { call.close(); } catch(e) {} return; }
   incomingMediaCall = call;
   callState = 'ringing';
-  showCallOverlay('📞 Call aa rahi hai...');
+  showCallOverlay('Incoming voice call');
   setCallButtons('ringing');
   if (navigator.vibrate) {
     navigator.vibrate([400, 200, 400, 200, 400]);
@@ -2713,13 +2822,13 @@ function onIncomingCall(call) {
 }
 async function acceptDiaryCall() {
   if (!incomingMediaCall) return;
-  try { await getCallMic(); } catch(e) { toast('Microphone Allow karo', 'error'); return; }
+  try { await getCallMic(); } catch(e) { toast('Please allow microphone access.', 'error'); return; }
   stopCallVibrate();
   mediaCall = incomingMediaCall;
   incomingMediaCall = null;
   mediaCall.answer(callStream);
   wireMediaCall(mediaCall);
-  document.getElementById('call-status').textContent = 'Call jud rahi hai...';
+  document.getElementById('call-status').textContent = 'Connecting...';
   setCallButtons('calling');
 }
 function wireMediaCall(call) {
@@ -2728,13 +2837,13 @@ function wireMediaCall(call) {
     audio.srcObject = stream;
     audio.play().catch(() => {});
     callState = 'connected';
-    document.getElementById('call-status').textContent = '✅ Baat ho rahi hai';
+    document.getElementById('call-status').textContent = 'Connected';
     setCallButtons('connected');
     startCallTimer();
     sendCallSignal('mute', { muted: callMuted });
   });
   call.on('close', () => { if (callState === 'connected' || callState === 'calling') resetCallUI('idle'); });
-  call.on('error', () => { toast('Call me dikkat aayi', 'error'); resetCallUI('idle'); });
+  call.on('error', () => { toast('Call connection problem', 'error'); resetCallUI('idle'); });
 }
 function toggleCallMute() {
   if (!callStream) return;
@@ -2802,17 +2911,18 @@ function resetCallUI(state) {
   <div class="call-name" id="call-name">Call</div>
   <div class="call-status" id="call-status"></div>
   <div class="call-timer" id="call-timer"></div>
-  <div class="call-mute-note" id="call-remote-muted">🔇 Saamne wala mute hai</div>
+  <div class="call-mute-note" id="call-remote-muted">🔇 Muted</div>
   <div class="call-actions">
     <div id="call-accept-wrap" style="display:none"><button class="call-round call-accept" onclick="acceptDiaryCall()">📞</button><div class="call-action-label">Accept</div></div>
     <div id="call-mute-wrap" style="display:none"><button class="call-round call-mute" id="call-mute-btn" onclick="toggleCallMute()">🎙️</button><div class="call-action-label" id="call-mute-label">Mute</div></div>
     <div id="call-min-wrap" style="display:none"><button class="call-round call-min" onclick="minimizeCall()">▾</button><div class="call-action-label">Minimize</div></div>
     <div><button class="call-round call-end" onclick="endDiaryCall(true)">📵</button><div class="call-action-label" id="call-end-label">End</div></div>
   </div>
-  <div style="font-size:12px;opacity:.65;margin-top:10px;">Call tabhi aayegi jab diary page khula ho.</div>
+  <div style="font-size:12px;opacity:.65;margin-top:10px;">Calls ring only while the diary is open.</div>
   <audio id="call-remote-audio" autoplay playsinline></audio>
 </div>
 <div id="call-mini" onclick="restoreCall()"><span>📞</span><span id="call-mini-timer">00:00</span><span id="call-mini-muted" style="display:none">🔇</span></div>
+<div class="reaction-bar" id="reaction-bar"></div>
 <div id="photo-viewer" onclick="this.classList.remove('active')"><img id="photo-viewer-img" alt="photo"/></div>
 </body>
 </html>
