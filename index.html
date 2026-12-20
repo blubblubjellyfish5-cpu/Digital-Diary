@@ -1168,6 +1168,16 @@ const { createClient } = supabase;
 const sb = createClient(SUPABASE_URL, SUPABASE_ANON_KEY);
 
 // ===================== STATE =====================
+// One-time old-login clear: sessions saved before this epoch are discarded
+// on load, so every existing device must log in once after the update.
+// New logins store the epoch and persist/multi-device normally after that.
+// For a future one-time clear of all logins, just bump this string.
+const SESSION_EPOCH = '2026-12-21-clear-v1';
+// Pure decision, unit-tested: only a session carrying the current epoch
+// may auto-login; missing/mismatched epoch (old login) is cleared.
+function sessionEpochValid(savedUser, epoch) {
+  return !!(savedUser && savedUser.sessionEpoch === epoch);
+}
 let currentUser = null;
 let allUpdates = [];
 let allReplies = {};
@@ -1190,6 +1200,9 @@ let chatSelected = new Set();
 let inactivityTimer = null;
 let warningTimer = null;
 let logoutCountdownInterval = null;
+let inactivityCheckInterval = null;
+let lastActivityAt = 0;
+let lastTimerResetAt = 0;
 const INACTIVITY_LIMIT = 60 * 60 * 1000; // 1 hour
 const WARNING_BEFORE = 60 * 1000; // show warning 60s before logout
 
@@ -1205,8 +1218,17 @@ window.addEventListener('DOMContentLoaded', () => {
   applyTheme(ls('theme') || 'auto');
   const saved = sessionStorage.getItem('diary_user');
   if (saved) {
-    currentUser = JSON.parse(saved);
-    initApp();
+    let savedUser = null;
+    try { savedUser = JSON.parse(saved); } catch(e) { savedUser = null; }
+    if (sessionEpochValid(savedUser, SESSION_EPOCH)) {
+      currentUser = savedUser;
+      initApp();
+    } else {
+      // Old login from before the one-time clear: discard it and stay on
+      // the login screen. A fresh login stores the current epoch.
+      sessionStorage.removeItem('diary_user');
+      toast('Please log in again.', '');
+    }
   }
   document.getElementById('login-password').addEventListener('keydown', e => {
     if (e.key === 'Enter') doLogin();
@@ -1228,7 +1250,7 @@ async function doLogin() {
     if (error) { console.error('Supabase login error:', error); showSupabaseErr(errEl, error); return; }
     if (!data) { showErr(errEl, 'User not found.'); return; }
     if (data.password !== password) { showErr(errEl, 'Incorrect password.'); return; }
-    const safeUser = { id: data.id, username: data.username, password: data.password, last_active: data.last_active };
+    const safeUser = { id: data.id, username: data.username, password: data.password, last_active: data.last_active, sessionEpoch: SESSION_EPOCH };
     currentUser = safeUser;
     sessionStorage.setItem('diary_user', JSON.stringify(safeUser));
     const { error: updateErr } = await sb.from('users').update({ last_active: new Date().toISOString() }).eq('id', safeUser.id);
@@ -1261,7 +1283,12 @@ function showSupabaseErr(el, error) {
 }
 
 function logout() {
-  clearInactivityTimers();
+  if (typeof stopCallPresence === 'function') stopCallPresence();
+  if (typeof diaryPeer !== 'undefined' && diaryPeer) {
+    try { diaryPeer.destroy(); } catch(e) {}
+    diaryPeer = null; diaryPeerReady = false;
+  }
+  clearInactivityTimers(true);
   sessionStorage.removeItem('diary_user');
   currentUser = null;
   realtimeChannels.forEach(c => sb.removeChannel(c));
@@ -1308,18 +1335,43 @@ function updateSidebarUser() {
 }
 
 // ===================== AUTO LOGOUT =====================
+// Pure decision, unit-tested: log out only after the full idle limit and
+// never while a call is ringing/calling/connected (defer until it ends).
+function idleLogoutDue(now, lastActivity, state, limit) {
+  return (now - lastActivity >= limit) && state === 'idle';
+}
+function currentCallState() {
+  return (typeof callState !== 'undefined' && callState) ? callState : 'idle';
+}
+function doIdleLogout() {
+  hideLogoutWarning();
+  logout(); // same path as manual logout: presence stops, peer destroyed, session cleared
+  toast('You were logged out after 1 hour of inactivity.', 'error');
+}
+function checkInactivity() {
+  if (!currentUser || !lastActivityAt) return false;
+  if (Date.now() - lastActivityAt < INACTIVITY_LIMIT) return false;
+  if (!idleLogoutDue(Date.now(), lastActivityAt, currentCallState(), INACTIVITY_LIMIT)) {
+    hideLogoutWarning(); // in a call: defer, the 30s check retries after it ends
+    return false;
+  }
+  doIdleLogout();
+  return true;
+}
 function startInactivityTimer() {
   clearInactivityTimers();
+  lastActivityAt = Date.now();
+  lastTimerResetAt = lastActivityAt;
   // Warning at 59 minutes
   warningTimer = setTimeout(() => {
-    showLogoutWarning();
+    if (currentCallState() === 'idle') showLogoutWarning();
   }, INACTIVITY_LIMIT - WARNING_BEFORE);
-  // Actual logout at 60 minutes
-  inactivityTimer = setTimeout(() => {
-    hideLogoutWarning();
-    toast('Logged out due to inactivity', 'error');
-    logout();
-  }, INACTIVITY_LIMIT);
+  // Actual logout at 60 minutes (wall-clock check also runs every 30s and
+  // on tab return, since timers pause/throttle in background or sleep)
+  inactivityTimer = setTimeout(checkInactivity, INACTIVITY_LIMIT);
+  if (!inactivityCheckInterval) {
+    inactivityCheckInterval = setInterval(checkInactivity, 30000);
+  }
 }
 
 function showLogoutWarning() {
@@ -1340,21 +1392,40 @@ function hideLogoutWarning() {
   if (logoutCountdownInterval) { clearInterval(logoutCountdownInterval); logoutCountdownInterval = null; }
 }
 
-function clearInactivityTimers() {
+function clearInactivityTimers(stopCheck) {
   if (inactivityTimer) { clearTimeout(inactivityTimer); inactivityTimer = null; }
   if (warningTimer) { clearTimeout(warningTimer); warningTimer = null; }
+  if (stopCheck && inactivityCheckInterval) {
+    clearInterval(inactivityCheckInterval); inactivityCheckInterval = null;
+  }
   hideLogoutWarning();
 }
 
 function resetInactivity() {
   if (!currentUser) return;
-  startInactivityTimer();
+  const now = Date.now();
+  lastActivityAt = now;
+  // Rescheduling timers on every mousemove/scroll tick is churn; the
+  // wall-clock check uses lastActivityAt, so reschedule at most every 5s.
+  if (now - lastTimerResetAt >= 5000) startInactivityTimer();
 }
 
-// Track user activity
-['mousedown','mousemove','keydown','touchstart','scroll','click'].forEach(ev => {
+// Track user activity (typing in chat/entries is covered by keydown)
+['pointerdown','keydown','touchstart','scroll','mousemove','click'].forEach(ev => {
   document.addEventListener(ev, () => { if (currentUser) resetInactivity(); }, { passive: true });
 });
+
+// Returning to the tab: check idle FIRST (a >1h absence logs out, it does
+// not count as fresh activity), then count the return as activity.
+function onTabReturn() {
+  if (!currentUser) return;
+  if (checkInactivity()) return;
+  resetInactivity();
+}
+document.addEventListener('visibilitychange', () => {
+  if (document.visibilityState === 'visible') onTabReturn();
+});
+window.addEventListener('focus', onTabReturn);
 
 // ===================== UNSAVED CHANGES / BEFORE UNLOAD =====================
 function setupBeforeUnload() {
@@ -3173,6 +3244,8 @@ async function removeChatWallpaper() {
 
 // ---------- Voice call (PeerJS / WebRTC, no PIN: identity from login) ----------
 let diaryPeer = null, diaryPeerReady = false, myPeerId = null, otherPeerId = null;
+let callPresenceTimer = null, callPresencePath = null, callPresenceListenersOn = false;
+let callPeerBase = null, callPeerUserHash = null, callPresenceLastAt = 0;
 let mediaCall = null, dataConn = null, incomingMediaCall = null, callStream = null;
 let callTimerInt = null, callStartedAt = 0, callMuted = false, callState = 'idle'; // idle|calling|ringing|connected
 let vibrateInt = null;
@@ -3180,26 +3253,114 @@ async function shaHex(text) {
   const buf = await crypto.subtle.digest('SHA-256', new TextEncoder().encode(text));
   return Array.from(new Uint8Array(buf)).map(b => b.toString(16).padStart(2, '0')).join('');
 }
-async function setupDiaryCall() {
-  updateIgChatHeader();
+function randomCallSuffix() {
+  const chars = 'abcdefghijklmnopqrstuvwxyz0123456789';
+  let out = '';
+  try {
+    const buf = new Uint8Array(10);
+    crypto.getRandomValues(buf);
+    buf.forEach(b => { out += chars[b % chars.length]; });
+  } catch(e) {
+    for (let i = 0; i < 10; i++) out += chars[Math.floor(Math.random() * chars.length)];
+  }
+  return out;
+}
+function makeCallPeerId() {
+  // Unique per device/tab/session: the same user can stay logged in on
+  // phone + PC + extra tabs without fighting over one fixed PeerJS ID.
+  return callPeerBase + '-' + callPeerUserHash + '-' + randomCallSuffix();
+}
+function parseCallPresence(text, now) {
+  try {
+    const data = JSON.parse(text);
+    if (!data || typeof data.peerId !== 'string' || !data.peerId) return null;
+    const ts = Number(data.ts);
+    if (!isFinite(ts)) return null;
+    const age = (now == null ? Date.now() : now) - ts;
+    if (age < -60000 || age > 60000) return null; // stale (or clock-skewed) = not here
+    return { peerId: data.peerId, ts };
+  } catch(e) { return null; }
+}
+async function publishCallPresence(force) {
+  // Heartbeat: tell the other user which device/tab is active right now.
+  // Stored as .txt + text/plain in the existing chat-photos bucket (the
+  // bucket rejected application/json before; plain text works).
+  if (!currentUser || !diaryPeerReady || !myPeerId || !callPresencePath) return;
+  if (document.visibilityState === 'hidden') return; // background tabs must not steal calls
+  if (!force && Date.now() - callPresenceLastAt < 4000) return; // tap-spam guard
+  callPresenceLastAt = Date.now();
+  const body = new Blob([JSON.stringify({ peerId: myPeerId, ts: Date.now() })], { type: 'text/plain' });
+  try {
+    const { error } = await sb.storage.from('chat-photos')
+      .upload(callPresencePath, body, { contentType: 'text/plain', upsert: true });
+    if (error) throw error;
+  } catch(e) {
+    try {
+      await sb.storage.from('chat-photos').remove([callPresencePath]);
+      await sb.storage.from('chat-photos')
+        .upload(callPresencePath, body, { contentType: 'text/plain' });
+    } catch(e2) { /* presence is best-effort; next heartbeat retries */ }
+  }
+}
+function startCallPresence() {
+  stopCallPresence();
+  publishCallPresence(true);
+  callPresenceTimer = setInterval(publishCallPresence, 20000);
+  if (!callPresenceListenersOn) {
+    callPresenceListenersOn = true;
+    // Whichever device was touched/focused last claims incoming calls.
+    window.addEventListener('focus', () => publishCallPresence(true));
+    document.addEventListener('visibilitychange', () => {
+      if (document.visibilityState === 'visible') publishCallPresence(true);
+    });
+    document.addEventListener('pointerdown', () => publishCallPresence(false), { passive: true });
+  }
+}
+function stopCallPresence() {
+  if (callPresenceTimer) clearInterval(callPresenceTimer);
+  callPresenceTimer = null;
+}
+async function fetchOtherCallPresence() {
   const other = otherDiaryUser();
-  if (!other || typeof Peer === 'undefined') return;
-  const pair = [currentUser.username, other.username].sort().join('|');
-  const base = 'diarycall-' + (await shaHex('digital-diary:' + pair)).slice(0, 28);
-  myPeerId = base + '-' + (await shaHex(currentUser.username)).slice(0, 8);
-  otherPeerId = base + '-' + (await shaHex(other.username)).slice(0, 8);
+  if (!other) return null;
+  try {
+    const path = 'presence/' + (await shaHex(other.username)).slice(0, 16) + '.txt';
+    const res = await fetch(wallpaperPublicUrl(path) + '?t=' + Date.now(), { cache: 'no-store' });
+    if (!res.ok) return null;
+    return parseCallPresence(await res.text());
+  } catch(e) { return null; }
+}
+function createDiaryPeer(retriesLeft) {
+  myPeerId = makeCallPeerId();
+  diaryPeerReady = false;
   if (diaryPeer) { try { diaryPeer.destroy(); } catch(e) {} }
   diaryPeer = new Peer(myPeerId, { debug: 0 });
-  diaryPeer.on('open', () => { diaryPeerReady = true; });
+  diaryPeer.on('open', () => { diaryPeerReady = true; startCallPresence(); });
   diaryPeer.on('call', onIncomingCall);
-  diaryPeer.on('connection', conn => { dataConn = conn; wireDataConn(conn); });
+  diaryPeer.on('connection', conn => {
+    dataConn = conn;
+    if (conn.peer) otherPeerId = conn.peer; // reply signals go to the actual caller device
+    wireDataConn(conn);
+  });
   diaryPeer.on('error', err => {
-    if (err.type === 'peer-unavailable' && callState === 'calling') {
+    if (err.type === 'unavailable-id' && retriesLeft > 0) {
+      createDiaryPeer(retriesLeft - 1); // fresh random suffix, try again
+    } else if (err.type === 'peer-unavailable' && callState === 'calling') {
       toast('The other person is not in the diary right now.', 'error');
       resetCallUI('idle');
     }
   });
   diaryPeer.on('disconnected', () => { try { diaryPeer.reconnect(); } catch(e) {} });
+}
+async function setupDiaryCall() {
+  updateIgChatHeader();
+  const other = otherDiaryUser();
+  if (!other || typeof Peer === 'undefined') return;
+  const pair = [currentUser.username, other.username].sort().join('|');
+  callPeerBase = 'diarycall-' + (await shaHex('digital-diary:' + pair)).slice(0, 28);
+  callPeerUserHash = (await shaHex(currentUser.username)).slice(0, 8);
+  callPresencePath = 'presence/' + (await shaHex(currentUser.username)).slice(0, 16) + '.txt';
+  createDiaryPeer(2);
 }
 function wireDataConn(conn) {
   conn.on('data', msg => {
@@ -3247,6 +3408,13 @@ async function startDiaryCall() {
   if (callState !== 'idle') return;
   if (!diaryPeerReady) { toast('Call is getting ready, one moment...', ''); setupDiaryCall(); return; }
   try { await getCallMic(); } catch(e) { toast('Please allow microphone access to make a call.', 'error'); return; }
+  const presence = await fetchOtherCallPresence();
+  if (!presence) { toast('The other person is not in the diary right now.', 'error'); return; }
+  if (otherPeerId !== presence.peerId && dataConn) {
+    try { dataConn.close(); } catch(e) {}
+    dataConn = null; // signals must go to the same device we are calling
+  }
+  otherPeerId = presence.peerId;
   callState = 'calling';
   showCallOverlay('Calling...');
   setCallButtons('calling');
@@ -3258,6 +3426,7 @@ async function startDiaryCall() {
 function onIncomingCall(call) {
   if (callState !== 'idle') { try { call.close(); } catch(e) {} return; }
   incomingMediaCall = call;
+  if (call.peer) otherPeerId = call.peer;
   callState = 'ringing';
   showCallOverlay('Incoming voice call');
   setCallButtons('ringing');
