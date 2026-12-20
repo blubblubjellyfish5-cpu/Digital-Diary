@@ -550,7 +550,7 @@ body.chat-open .main-content{overflow:hidden;}
 .ig-chat-name{font-size:15px;color:#000;}
 [data-theme="dark"] .ig-chat-name{color:#fff;}
 .ig-chat-sub{font-size:11px;color:#737373;}
-.ig-call-btn{width:40px;height:40px;background:none;color:#000;font-size:21px;}
+.ig-call-btn{width:40px;height:40px;background:none;color:#000;font-size:21px;display:flex;align-items:center;justify-content:center;}
 [data-theme="dark"] .ig-call-btn{color:#fff;}
 .chat-messages{flex:1;min-height:0;overflow-y:auto;overflow-x:hidden;overscroll-behavior:contain;-webkit-overflow-scrolling:touch;background:#fff;padding:14px 14px 10px;scrollbar-width:none;}
 .chat-messages::-webkit-scrollbar{display:none;}
@@ -841,7 +841,7 @@ body.chat-open .chat-container{margin:0;}
               <div class="avatar" id="ig-chat-avatar">?</div>
               <div><div class="ig-chat-name" id="ig-chat-name">Chat</div><div class="ig-chat-sub">Diary</div></div>
             </div>
-            <button class="ig-call-btn" id="ig-call-btn" onclick="startDiaryCall()" title="Voice call">📞</button>
+            <button class="ig-call-btn" id="ig-call-btn" onclick="startDiaryCall()" title="Voice call" aria-label="Voice call"><svg width="25" height="25" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M22 16.92v3a2 2 0 0 1-2.18 2 19.79 19.79 0 0 1-8.63-3.07 19.5 19.5 0 0 1-6-6A19.79 19.79 0 0 1 2.08 4.18 2 2 0 0 1 4.06 2h3a2 2 0 0 1 2 1.72c.13.96.36 1.9.7 2.81a2 2 0 0 1-.45 2.11L8.09 9.91a16 16 0 0 0 6 6l1.27-1.27a2 2 0 0 1 2.11-.45c.91.34 1.85.57 2.81.7A2 2 0 0 1 22 16.92z"/></svg></button>
           </div>
           <div class="wallpaper-menu" id="wallpaper-menu">
             <button onclick="document.getElementById('wallpaper-menu').classList.remove('open');document.getElementById('chat-wallpaper-input').click()">Change chat wallpaper</button>
