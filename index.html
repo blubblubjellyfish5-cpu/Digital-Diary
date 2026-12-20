@@ -2123,7 +2123,7 @@ async function renderChat() {
     const menuHTML = `
       <button class="chat-msg-menu-btn" onclick="toggleChatMsgMenu(event,'menu-${m.id}')">⋮</button>
       <div class="chat-msg-dropdown" id="menu-${m.id}">
-        <button class="chat-msg-dropdown-item" onclick="closeChatMsgMenu('menu-${m.id}');openReactionBar('${m.id}')">😊 React</button>
+        <button class="chat-msg-dropdown-item" onclick="event.stopPropagation();closeChatMsgMenu('menu-${m.id}');openReactionBar('${m.id}')">😊 React</button>
         <button class="chat-msg-dropdown-item" onclick="closeChatMsgMenu('menu-${m.id}');startReply('${m.id}')">↩ Reply</button>
         ${isOwn ? (!chatSelectMode ? `<button class="chat-msg-dropdown-item" onclick="enterSelectAndCheck('${m.id}')">☑ Select</button>` : `<button class="chat-msg-dropdown-item" onclick="checkMsgFromMenu('${m.id}')">☑ Select this</button>`) : ''}
         ${isOwn ? `<button class="chat-msg-dropdown-item danger" onclick="closeChatMsgMenu('menu-${m.id}');confirmDeleteSingleMessage('${m.id}')">🗑️ Delete</button>` : ''}
@@ -2708,6 +2708,7 @@ function openReactionBar(msgId, anchorEl) {
   const bar = document.getElementById('reaction-bar');
   bar.innerHTML = REACTION_EMOJIS.map(e =>
     `<button class="${m.reaction === e ? 'active' : ''}" onclick="pickReaction('${e}')" aria-label="React ${e}">${e}</button>`).join('');
+  bar.dataset.openedAt = Date.now();
   bar.classList.add('open');
   const bubble = anchorEl || document.querySelector(`#chat-msg-${msgId} .chat-bubble`);
   const r = bubble ? bubble.getBoundingClientRect() : { top: 200, left: 40, width: 200 };
@@ -2726,7 +2727,7 @@ async function pickReaction(emoji) {
 }
 document.addEventListener('click', (e) => {
   const bar = document.getElementById('reaction-bar');
-  if (bar && bar.classList.contains('open') && !bar.contains(e.target)) closeReactionBar();
+  if (bar && bar.classList.contains('open') && !bar.contains(e.target) && Date.now() - (+bar.dataset.openedAt || 0) > 350) closeReactionBar();
 });
 // Long-press a bubble to open the reaction bar (Instagram style)
 let longPressTimer = null;
