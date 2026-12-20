@@ -514,24 +514,30 @@ select.form-input:focus{border-color:var(--accent4);outline:none;}
 .reply-preview .rp-text{flex:1;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;}
 .reply-preview button{background:none;border:none;font-size:17px;cursor:pointer;color:var(--text2);}
 .chat-attach-btn{width:44px;height:44px;border-radius:50%;border:1.5px solid var(--card-border);background:var(--bg2);font-size:19px;cursor:pointer;flex-shrink:0;}
-/* Call overlay */
-#call-overlay{display:none;position:fixed;inset:0;z-index:9999;background:linear-gradient(160deg,#3A1F1A,#7A2E24 60%,#D95F52);color:#fff;flex-direction:column;align-items:center;justify-content:center;gap:14px;text-align:center;padding:24px;}
+/* Call overlay — Instagram style */
+#call-overlay{display:none;position:fixed;inset:0;z-index:9999;background:radial-gradient(120% 90% at 50% 0%,#262626 0%,#000 60%);color:#fff;flex-direction:column;align-items:center;text-align:center;padding:max(28px,env(safe-area-inset-top)) 24px max(34px,env(safe-area-inset-bottom));}
 #call-overlay.active{display:flex;}
-#call-overlay .call-avatar{width:110px;height:110px;border-radius:50%;background:rgba(255,255,255,.18);display:flex;align-items:center;justify-content:center;font-size:46px;font-weight:700;overflow:hidden;}
+#call-overlay .call-avatar{width:132px;height:132px;border-radius:50%;background:#262626;display:flex;align-items:center;justify-content:center;font-size:52px;font-weight:600;overflow:hidden;margin-top:9vh;box-shadow:0 12px 40px rgba(0,0,0,.55);}
 #call-overlay .call-avatar img{width:100%;height:100%;object-fit:cover;}
-.call-name{font-size:30px;font-weight:700;}
-.call-status{font-size:16px;opacity:.85;min-height:22px;}
-.call-timer{font-size:34px;font-weight:800;letter-spacing:2px;min-height:42px;}
-.call-mute-note{font-size:14px;background:rgba(0,0,0,.3);padding:5px 16px;border-radius:99px;display:none;}
-.call-actions{display:flex;gap:26px;margin-top:18px;align-items:center;}
-.call-round{width:68px;height:68px;border-radius:50%;border:none;font-size:28px;cursor:pointer;color:#fff;}
-.call-accept{background:#2e8b57;animation:callPulse 1s ease-in-out infinite;}
-.call-decline,.call-end{background:#c0392b;}
-.call-mute,.call-min{background:rgba(255,255,255,.22);}
-@keyframes callPulse{0%,100%{transform:scale(1)}50%{transform:scale(1.08)}}
-.call-action-label{font-size:12px;margin-top:7px;opacity:.9;}
-#call-mini{display:none;position:fixed;right:16px;bottom:86px;z-index:9998;background:#7A2E24;color:#fff;border-radius:99px;padding:12px 18px;font-weight:700;cursor:pointer;box-shadow:0 10px 30px rgba(0,0,0,.35);align-items:center;gap:8px;}
+.call-name{font-size:26px;font-weight:600;margin-top:22px;letter-spacing:.2px;}
+.call-status{font-size:15px;color:rgba(255,255,255,.65);min-height:21px;margin-top:6px;}
+.call-timer{font-size:15px;color:rgba(255,255,255,.65);min-height:21px;margin-top:2px;font-variant-numeric:tabular-nums;}
+.call-mute-note{font-size:13px;background:rgba(255,255,255,.14);color:#fff;padding:6px 14px;border-radius:99px;display:none;align-items:center;gap:7px;margin-top:14px;}
+.call-mute-note svg{width:15px;height:15px;}
+.call-actions{display:flex;gap:26px;margin-top:auto;align-items:flex-start;justify-content:center;flex-wrap:wrap;}
+.call-round{width:64px;height:64px;border-radius:50%;border:none;cursor:pointer;color:#fff;background:rgba(255,255,255,.16);display:flex;align-items:center;justify-content:center;transition:background .15s,color .15s,transform .1s;-webkit-tap-highlight-color:transparent;}
+.call-round:active{transform:scale(.94);}
+.call-round svg{width:28px;height:28px;}
+.call-round.toggled{background:#fff;color:#000;}
+.call-accept{background:#22c55e;animation:callPulse 1.2s ease-in-out infinite;}
+.call-decline,.call-end{background:#ed4956;}
+.call-end svg,.call-decline svg{transform:rotate(135deg);}
+@keyframes callPulse{0%,100%{transform:scale(1)}50%{transform:scale(1.07)}}
+.call-action-label{font-size:12px;margin-top:8px;color:rgba(255,255,255,.85);}
+#call-mini{display:none;position:fixed;right:16px;bottom:86px;z-index:9998;background:#1c1c1e;color:#fff;border:1px solid rgba(255,255,255,.14);border-radius:99px;padding:11px 18px;font-weight:600;cursor:pointer;box-shadow:0 10px 30px rgba(0,0,0,.45);align-items:center;gap:9px;font-variant-numeric:tabular-nums;}
 #call-mini.active{display:flex;}
+#call-mini svg{width:17px;height:17px;}
+#call-mini-muted{display:none;align-items:center;color:rgba(255,255,255,.75);}
 #photo-viewer{display:none;position:fixed;inset:0;z-index:9997;background:rgba(0,0,0,.92);align-items:center;justify-content:center;padding:18px;}
 #photo-viewer.active{display:flex;}
 #photo-viewer img{max-width:100%;max-height:100%;border-radius:12px;}
@@ -1283,6 +1289,7 @@ function showSupabaseErr(el, error) {
 }
 
 function logout() {
+  if (typeof resetCallUI === 'function') resetCallUI('idle'); // stops mic tracks fully
   if (typeof stopCallPresence === 'function') stopCallPresence();
   if (typeof diaryPeer !== 'undefined' && diaryPeer) {
     try { diaryPeer.destroy(); } catch(e) {}
@@ -3249,6 +3256,7 @@ let callPeerBase = null, callPeerUserHash = null, callPresenceLastAt = 0;
 let mediaCall = null, dataConn = null, incomingMediaCall = null, callStream = null;
 let callTimerInt = null, callStartedAt = 0, callMuted = false, callState = 'idle'; // idle|calling|ringing|connected
 let vibrateInt = null;
+let callSpeakerOn = false; // phone default: earpiece (false) / speaker (true)
 async function shaHex(text) {
   const buf = await crypto.subtle.digest('SHA-256', new TextEncoder().encode(text));
   return Array.from(new Uint8Array(buf)).map(b => b.toString(16).padStart(2, '0')).join('');
@@ -3366,8 +3374,8 @@ function wireDataConn(conn) {
   conn.on('data', msg => {
     if (!msg || !msg.type) return;
     if (msg.type === 'mute') {
-      document.getElementById('call-remote-muted').style.display = msg.muted ? 'block' : 'none';
-      document.getElementById('call-mini-muted').style.display = msg.muted ? 'inline' : 'none';
+      document.getElementById('call-remote-muted').style.display = msg.muted ? 'inline-flex' : 'none';
+      document.getElementById('call-mini-muted').style.display = msg.muted ? 'inline-flex' : 'none';
     } else if (msg.type === 'declined') {
       toast('Call declined', '');
       resetCallUI('idle');
@@ -3387,8 +3395,102 @@ function sendCallSignal(type, extra) {
   }
 }
 async function getCallMic() {
-  if (!callStream) callStream = await navigator.mediaDevices.getUserMedia({ audio: true, video: false });
+  const live = callStream && callStream.getAudioTracks().some(t => t.readyState === 'live');
+  if (!live) {
+    callStream = await navigator.mediaDevices.getUserMedia({
+      audio: { echoCancellation: true, noiseSuppression: true, autoGainControl: true },
+      video: false
+    });
+  }
   return callStream;
+}
+function stopCallMic() {
+  // Fully release the microphone so the browser/OS ends the "call in progress" state.
+  if (callStream) {
+    callStream.getTracks().forEach(t => { try { t.stop(); } catch(e) {} });
+    callStream = null;
+  }
+}
+// Phone-like = earpiece exists. Tablets/laptops stay on normal speaker, no toggle.
+function isPhoneLikeCallDevice(env) {
+  const ua = (env && env.ua) || '';
+  const touch = (env && env.maxTouchPoints) || 0;
+  const minSide = Math.min((env && env.screenW) || 9999, (env && env.screenH) || 9999);
+  if (/iPad|Tablet|PlayBook|Silk/i.test(ua)) return false;
+  if (/iPhone|iPod/i.test(ua)) return true;
+  if (/Android/i.test(ua)) return /Mobile/i.test(ua); // Android tablets omit "Mobile"
+  return touch > 0 && minSide <= 480;
+}
+function callDeviceEnv() {
+  return {
+    ua: navigator.userAgent || '',
+    maxTouchPoints: navigator.maxTouchPoints || 0,
+    screenW: (window.screen && screen.width) || window.innerWidth || 9999,
+    screenH: (window.screen && screen.height) || window.innerHeight || 9999
+  };
+}
+function isPhoneLike() { return isPhoneLikeCallDevice(callDeviceEnv()); }
+// Pick an audio-output device for earpiece vs speaker from enumerateDevices() output.
+function pickCallSink(devices, speakerOn) {
+  const outs = (devices || []).filter(d => d && d.kind === 'audiooutput');
+  if (!outs.length) return null;
+  const byLabel = re => outs.find(d => re.test(d.label || ''));
+  if (speakerOn) {
+    return byLabel(/speaker|loudspeaker/i) ||
+           outs.find(d => d.deviceId === 'default') || null;
+  }
+  return byLabel(/earpiece|receiver|handset|communications/i) ||
+         outs.find(d => d.deviceId === 'communications') || null;
+}
+async function applyCallAudioRoute() {
+  if (!isPhoneLike()) return true; // tablet/laptop: normal speaker, nothing to route
+  const audio = document.getElementById('call-remote-audio');
+  if (!audio || typeof audio.setSinkId !== 'function' ||
+      !navigator.mediaDevices || !navigator.mediaDevices.enumerateDevices) return false;
+  try {
+    const devices = await navigator.mediaDevices.enumerateDevices();
+    const sink = pickCallSink(devices, callSpeakerOn);
+    if (!sink) return false;
+    await audio.setSinkId(sink.deviceId);
+    return true;
+  } catch(e) { return false; }
+}
+const CALL_SVG = {
+  mic: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><rect x="9" y="2" width="6" height="12" rx="3"/><path d="M5 10a7 7 0 0 0 14 0"/><path d="M12 19v3"/></svg>',
+  micOff: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><rect x="9" y="2" width="6" height="12" rx="3"/><path d="M5 10a7 7 0 0 0 14 0"/><path d="M12 19v3"/><line x1="3" y1="3" x2="21" y2="21"/></svg>',
+  speaker: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M11 5 6 9H3v6h3l5 4z"/><path d="M15.5 8.5a5 5 0 0 1 0 7"/><path d="M18.5 5.5a9.5 9.5 0 0 1 0 13"/></svg>',
+  earpiece: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M11 5 6 9H3v6h3l5 4z"/><path d="M15.5 9.5a3.5 3.5 0 0 1 0 5"/></svg>'
+};
+function updateCallMuteUI() {
+  const btn = document.getElementById('call-mute-btn');
+  btn.innerHTML = callMuted ? CALL_SVG.micOff : CALL_SVG.mic;
+  btn.classList.toggle('toggled', callMuted);
+  btn.setAttribute('aria-label', callMuted ? 'Unmute' : 'Mute');
+  document.getElementById('call-mute-label').textContent = callMuted ? 'Unmute' : 'Mute';
+  const mini = document.getElementById('call-mini-muted');
+  mini.innerHTML = CALL_SVG.micOff;
+  mini.style.display = callMuted ? 'inline-flex' : 'none';
+}
+function updateCallSpeakerUI() {
+  const btn = document.getElementById('call-speaker-btn');
+  if (!btn) return;
+  btn.innerHTML = callSpeakerOn ? CALL_SVG.speaker : CALL_SVG.earpiece;
+  btn.classList.toggle('toggled', callSpeakerOn);
+  btn.setAttribute('aria-label', callSpeakerOn ? 'Switch to earpiece' : 'Switch to speaker');
+  document.getElementById('call-speaker-label').textContent = callSpeakerOn ? 'Speaker' : 'Earpiece';
+}
+async function toggleCallSpeaker() {
+  const target = !callSpeakerOn;
+  const previous = callSpeakerOn;
+  callSpeakerOn = target;
+  const ok = await applyCallAudioRoute();
+  if (!ok) {
+    callSpeakerOn = previous; // keep UI honest when the device cannot switch
+    updateCallSpeakerUI();
+    toast('Speaker switching is not supported on this device.', '');
+    return;
+  }
+  updateCallSpeakerUI();
 }
 function showCallOverlay(status) {
   const other = otherDiaryUser();
@@ -3400,16 +3502,20 @@ function showCallOverlay(status) {
 }
 function setCallButtons(mode) { // ringing | calling | connected
   document.getElementById('call-accept-wrap').style.display = mode === 'ringing' ? 'block' : 'none';
-  document.getElementById('call-mute-wrap').style.display = mode === 'connected' ? 'block' : 'none';
+  document.getElementById('call-mute-wrap').style.display = mode === 'ringing' ? 'none' : 'block';
+  document.getElementById('call-speaker-wrap').style.display =
+    (mode !== 'ringing' && isPhoneLike()) ? 'block' : 'none';
   document.getElementById('call-min-wrap').style.display = mode === 'connected' ? 'block' : 'none';
   document.getElementById('call-end-label').textContent = mode === 'ringing' ? 'Decline' : 'End';
+  updateCallMuteUI();
+  updateCallSpeakerUI();
 }
 async function startDiaryCall() {
   if (callState !== 'idle') return;
   if (!diaryPeerReady) { toast('Call is getting ready, one moment...', ''); setupDiaryCall(); return; }
   try { await getCallMic(); } catch(e) { toast('Please allow microphone access to make a call.', 'error'); return; }
   const presence = await fetchOtherCallPresence();
-  if (!presence) { toast('The other person is not in the diary right now.', 'error'); return; }
+  if (!presence) { stopCallMic(); toast('The other person is not in the diary right now.', 'error'); return; }
   if (otherPeerId !== presence.peerId && dataConn) {
     try { dataConn.close(); } catch(e) {}
     dataConn = null; // signals must go to the same device we are calling
@@ -3451,6 +3557,7 @@ function wireMediaCall(call) {
   call.on('stream', stream => {
     const audio = document.getElementById('call-remote-audio');
     audio.srcObject = stream;
+    applyCallAudioRoute(); // phone default: earpiece
     audio.play().catch(() => {});
     callState = 'connected';
     document.getElementById('call-status').textContent = 'Connected';
@@ -3465,8 +3572,7 @@ function toggleCallMute() {
   if (!callStream) return;
   callMuted = !callMuted;
   callStream.getAudioTracks().forEach(t => { t.enabled = !callMuted; });
-  document.getElementById('call-mute-btn').textContent = callMuted ? '🔇' : '🎙️';
-  document.getElementById('call-mute-label').textContent = callMuted ? 'Unmute' : 'Mute';
+  updateCallMuteUI();
   sendCallSignal('mute', { muted: callMuted });
 }
 function endDiaryCall(notify) {
@@ -3508,13 +3614,15 @@ function resetCallUI(state) {
   incomingMediaCall = null; mediaCall = null;
   callState = state || 'idle';
   callMuted = false;
-  if (callStream) callStream.getAudioTracks().forEach(t => { t.enabled = true; });
-  document.getElementById('call-mute-btn').textContent = '🎙️';
-  document.getElementById('call-mute-label').textContent = 'Mute';
+  callSpeakerOn = false; // next call starts on earpiece again (phones)
+  stopCallMic();
+  updateCallMuteUI();
+  updateCallSpeakerUI();
   document.getElementById('call-remote-muted').style.display = 'none';
-  document.getElementById('call-mini-muted').style.display = 'none';
   document.getElementById('call-timer').textContent = '';
-  document.getElementById('call-remote-audio').srcObject = null;
+  const remoteAudio = document.getElementById('call-remote-audio');
+  try { remoteAudio.pause(); } catch(e) {}
+  remoteAudio.srcObject = null;
   document.getElementById('call-overlay').classList.remove('active');
   document.getElementById('call-mini').classList.remove('active');
 }
@@ -3549,23 +3657,23 @@ function closeSidebarDrawer(){ hideSidebar(); }
 })();
 </script>
 
-<!-- ===== Voice call UI (added) ===== -->
+<!-- ===== Voice call UI (Instagram style) ===== -->
 <div id="call-overlay">
   <div class="call-avatar" id="call-avatar">?</div>
   <div class="call-name" id="call-name">Call</div>
   <div class="call-status" id="call-status"></div>
   <div class="call-timer" id="call-timer"></div>
-  <div class="call-mute-note" id="call-remote-muted">🔇 Muted</div>
+  <div class="call-mute-note" id="call-remote-muted"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><rect x="9" y="2" width="6" height="12" rx="3"/><path d="M5 10a7 7 0 0 0 14 0"/><path d="M12 19v3"/><line x1="3" y1="3" x2="21" y2="21"/></svg><span>Muted</span></div>
   <div class="call-actions">
-    <div id="call-accept-wrap" style="display:none"><button class="call-round call-accept" onclick="acceptDiaryCall()">📞</button><div class="call-action-label">Accept</div></div>
-    <div id="call-mute-wrap" style="display:none"><button class="call-round call-mute" id="call-mute-btn" onclick="toggleCallMute()">🎙️</button><div class="call-action-label" id="call-mute-label">Mute</div></div>
-    <div id="call-min-wrap" style="display:none"><button class="call-round call-min" onclick="minimizeCall()">▾</button><div class="call-action-label">Minimize</div></div>
-    <div><button class="call-round call-end" onclick="endDiaryCall(true)">📵</button><div class="call-action-label" id="call-end-label">End</div></div>
+    <div id="call-mute-wrap" style="display:none"><button class="call-round call-mute" id="call-mute-btn" onclick="toggleCallMute()" aria-label="Mute"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><rect x="9" y="2" width="6" height="12" rx="3"/><path d="M5 10a7 7 0 0 0 14 0"/><path d="M12 19v3"/></svg></button><div class="call-action-label" id="call-mute-label">Mute</div></div>
+    <div id="call-speaker-wrap" style="display:none"><button class="call-round call-speaker" id="call-speaker-btn" onclick="toggleCallSpeaker()" aria-label="Switch to speaker"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M11 5 6 9H3v6h3l5 4z"/><path d="M15.5 9.5a3.5 3.5 0 0 1 0 5"/></svg></button><div class="call-action-label" id="call-speaker-label">Earpiece</div></div>
+    <div id="call-min-wrap" style="display:none"><button class="call-round call-min" onclick="minimizeCall()" aria-label="Minimize"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="m6 9 6 6 6-6"/></svg></button><div class="call-action-label">Minimize</div></div>
+    <div id="call-accept-wrap" style="display:none"><button class="call-round call-accept" onclick="acceptDiaryCall()" aria-label="Accept"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M22 16.92v3a2 2 0 0 1-2.18 2 19.79 19.79 0 0 1-8.63-3.07 19.5 19.5 0 0 1-6-6A19.79 19.79 0 0 1 2.08 4.18 2 2 0 0 1 4.06 2h3a2 2 0 0 1 2 1.72c.13.96.36 1.9.7 2.81a2 2 0 0 1-.45 2.11L8.09 9.91a16 16 0 0 0 6 6l1.27-1.27a2 2 0 0 1 2.11-.45c.91.34 1.85.57 2.81.7A2 2 0 0 1 22 16.92z"/></svg></button><div class="call-action-label">Accept</div></div>
+    <div><button class="call-round call-end" onclick="endDiaryCall(true)" aria-label="End call"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M22 16.92v3a2 2 0 0 1-2.18 2 19.79 19.79 0 0 1-8.63-3.07 19.5 19.5 0 0 1-6-6A19.79 19.79 0 0 1 2.08 4.18 2 2 0 0 1 4.06 2h3a2 2 0 0 1 2 1.72c.13.96.36 1.9.7 2.81a2 2 0 0 1-.45 2.11L8.09 9.91a16 16 0 0 0 6 6l1.27-1.27a2 2 0 0 1 2.11-.45c.91.34 1.85.57 2.81.7A2 2 0 0 1 22 16.92z"/></svg></button><div class="call-action-label" id="call-end-label">End</div></div>
   </div>
-  <div style="font-size:12px;opacity:.65;margin-top:10px;">Calls ring only while the diary is open.</div>
   <audio id="call-remote-audio" autoplay playsinline></audio>
 </div>
-<div id="call-mini" onclick="restoreCall()"><span>📞</span><span id="call-mini-timer">00:00</span><span id="call-mini-muted" style="display:none">🔇</span></div>
+<div id="call-mini" onclick="restoreCall()"><span style="display:inline-flex"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M22 16.92v3a2 2 0 0 1-2.18 2 19.79 19.79 0 0 1-8.63-3.07 19.5 19.5 0 0 1-6-6A19.79 19.79 0 0 1 2.08 4.18 2 2 0 0 1 4.06 2h3a2 2 0 0 1 2 1.72c.13.96.36 1.9.7 2.81a2 2 0 0 1-.45 2.11L8.09 9.91a16 16 0 0 0 6 6l1.27-1.27a2 2 0 0 1 2.11-.45c.91.34 1.85.57 2.81.7A2 2 0 0 1 22 16.92z"/></svg></span><span id="call-mini-timer">00:00</span><span id="call-mini-muted"></span></div>
 <div class="reaction-bar" id="reaction-bar"></div>
 <div id="photo-viewer" onclick="this.classList.remove('active')"><img id="photo-viewer-img" alt="photo"/></div>
 
