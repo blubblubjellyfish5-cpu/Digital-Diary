@@ -578,7 +578,7 @@ body.chat-open .main-content{overflow:hidden;}
 .chat-input-row input{flex:1;min-width:0;border:none;background:transparent;padding:9px 2px;font-size:16px;color:#000;}
 [data-theme="dark"] .chat-input-row input{color:#fff;}
 .chat-input-row input:focus{border:none;outline:none;}
-.chat-attach-btn{width:36px;height:36px;border:none;background:transparent;font-size:19px;}
+.chat-attach-btn{width:36px;height:36px;border:none;background:transparent;font-size:19px;display:flex;align-items:center;justify-content:center;color:var(--text);}
 .chat-send-btn{border:none;background:none;color:#0095f6;font-weight:700;font-size:14px;cursor:pointer;padding:8px 10px;flex-shrink:0;}
 .reply-preview{flex-shrink:0;}
 .reaction-bar{position:fixed;z-index:9996;display:none;gap:2px;background:#fff;border:1px solid #dbdbdb;border-radius:99px;padding:6px 10px;box-shadow:0 8px 30px rgba(0,0,0,.18);}
@@ -887,7 +887,7 @@ body.chat-open .chat-container{margin:0;}
           <div class="reply-preview" id="reply-preview"><span>↩</span><span class="rp-text" id="reply-preview-text"></span><button onclick="cancelReply()">✕</button></div>
           <div class="chat-input-wrap">
             <div class="chat-input-row">
-              <button class="chat-attach-btn" onclick="document.getElementById('chat-photo-input').click()" title="Send photo">🖼️</button>
+              <button class="chat-attach-btn" onclick="document.getElementById('chat-photo-input').click()" title="Send photo" aria-label="Send photo"><svg width="26" height="26" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="3" width="18" height="18" rx="5"/><circle cx="9" cy="9" r="2"/><path d="m21 15-4.35-4.35a2 2 0 0 0-2.83 0L6 18.5"/></svg></button>
               <input type="file" id="chat-photo-input" accept="image/*" style="display:none" onchange="sendPhotoMessage(this)"/>
               <input type="text" id="chat-input" placeholder="Message..." onkeydown="if(event.key==='Enter')sendMessage()"/>
               <button class="chat-send-btn" onclick="sendMessage()">Send</button>
