@@ -592,7 +592,13 @@ body.chat-open .main-content{overflow:hidden;}
 [data-theme="dark"] .ig-chat-sub.is-online{color:#4ade80;}
 .ig-call-btn{width:40px;height:40px;background:none;color:#000;font-size:21px;display:flex;align-items:center;justify-content:center;}
 [data-theme="dark"] .ig-call-btn{color:#fff;}
-.chat-messages{flex:1;min-height:0;overflow-y:auto;overflow-x:hidden;overscroll-behavior:contain;-webkit-overflow-scrolling:touch;background:#fff;padding:14px 14px 10px;scrollbar-width:none;scroll-behavior:auto;overflow-anchor:none;}
+.chat-messages{flex:1;min-height:0;overflow-y:auto;overflow-x:hidden;overscroll-behavior:contain;-webkit-overflow-scrolling:touch;background:#fff;padding:14px 14px 10px;scrollbar-width:none;scroll-behavior:auto;overflow-anchor:none;display:flex;flex-direction:column;transform:translateZ(0);}
+/* Few messages sit at the BOTTOM (like Instagram); the auto margin on the
+   first item absorbs free space and collapses to 0 once history overflows,
+   so long chats scroll normally with no clipped top. Children never shrink. */
+.chat-messages>*{flex:0 0 auto;}
+.chat-messages>:first-child{margin-top:auto;}
+.chat-messages>.empty{margin-bottom:auto;}
 .chat-messages::-webkit-scrollbar{display:none;}
 [data-theme="dark"] .chat-messages{background:#000;}
 .chat-msg,.chat-msg-wrap{min-width:0;max-width:100%;}
@@ -930,9 +936,10 @@ body.chat-open .chat-container{margin:0;}
               <button class="btn btn-danger btn-sm" id="chat-delete-selected-btn" onclick="deleteSelectedMessages()" style="display:none;">🗑️ Delete Selected</button>
             </div>
           </div>
-          <div class="chat-messages" id="chat-messages">
-            <div class="empty"><div class="icon">💬</div><p>Start the conversation!</p></div>
-          </div>
+          <!-- Empty state is owned by renderChat (keyed node); a static
+               copy here was never tracked by the incremental renderer,
+               so it stayed on screen below real messages forever. -->
+          <div class="chat-messages" id="chat-messages"></div>
           <div class="reply-preview" id="reply-preview"><span>↩</span><span class="rp-text" id="reply-preview-text"></span><button onclick="cancelReply()">✕</button></div>
           <div class="chat-input-wrap">
             <div class="chat-input-row">
@@ -1226,7 +1233,7 @@ const sb = createClient(SUPABASE_URL, SUPABASE_ANON_KEY);
 // New logins store the epoch and persist/multi-device normally after that.
 // For a future one-time clear of all logins, just bump this string.
 const SESSION_EPOCH = '2026-12-21-clear-v1';
-const BUILD_VERSION = '2026-12-21-1853';
+const BUILD_VERSION = '2026-12-21-1900';
 // Pure decision, unit-tested: only a session carrying the current epoch
 // may auto-login; missing/mismatched epoch (old login) is cleared.
 function sessionEpochValid(savedUser, epoch) {
@@ -1572,6 +1579,10 @@ function clearInactivityTimers(stopCheck) {
 function resetInactivity() {
   if (!currentUser) return;
   const now = Date.now();
+  // Fires on every keydown/mousemove/scroll tick: at most one update per
+  // second is plenty for hour-scale idle limits and keeps typing/scrolling
+  // free of per-event work.
+  if (lastActivityAt && now - lastActivityAt < 1000) return;
   lastActivityAt = now;
   // Persist at most every 5s so reopening after app close can enforce
   // the idle limit from the real last-activity time.
@@ -1827,7 +1838,7 @@ let chatReconcileTimer = null;
 // reconcile, so coalesce it instead of fetching after every event.
 function scheduleChatReconcile() {
   clearTimeout(chatReconcileTimer);
-  chatReconcileTimer = setTimeout(() => { if (currentUser) loadChat(); }, 2000);
+  chatReconcileTimer = setTimeout(() => { if (currentUser) loadChat(true); }, 2000);
 }
 function startChatPolling() {
   stopChatPolling();
@@ -1840,30 +1851,55 @@ function startChatPolling() {
     // visible: every 5s. Unchanged results cost no render either way.
     if (document.visibilityState !== 'visible' && Date.now() - lastChatPollAt < 60000) return;
     lastChatPollAt = Date.now();
-    loadChat();
+    loadChat(true); // recent-only: never re-download the whole history
   }, 5000);
 }
 function stopChatPolling() {
   if (chatPollTimer) clearInterval(chatPollTimer);
   chatPollTimer = null;
 }
-let chatLoadInFlight = false, chatLoadPending = false, lastChatPollAt = 0;
-async function loadChat() {
+let chatLoadInFlight = false, chatLoadPending = false, chatLoadPendingRecent = true, lastChatPollAt = 0;
+// recentOnly=true (5s poll + realtime reconcile): fetch only the latest
+// 100 rows and UNION them into history. Downloading + parsing the entire
+// chat every 5s was main-thread/network churn that made typing feel slow
+// and the list feel like it kept refreshing. Full loads (login, tab
+// return, reconnect) stay authoritative via mergeChatMessages, so deletes
+// and old-message reactions still converge there and via realtime.
+async function loadChat(recentOnly) {
   // Coalesce overlapping calls (poll + focus + realtime reconcile) into
-  // one in-flight fetch plus at most one trailing re-run.
-  if (chatLoadInFlight) { chatLoadPending = true; return; }
+  // one in-flight fetch plus at most one trailing re-run (full wins).
+  if (chatLoadInFlight) {
+    chatLoadPending = true;
+    chatLoadPendingRecent = chatLoadPendingRecent && !!recentOnly;
+    return;
+  }
   chatLoadInFlight = true;
   try {
     const seq = ++chatLoadSeq;
-    const { data, error } = await sb.from('chat_messages').select('*').order('created_at', { ascending: true });
+    let query = sb.from('chat_messages').select('*');
+    query = recentOnly
+      ? query.order('created_at', { ascending: false }).limit(100)
+      : query.order('created_at', { ascending: true });
+    const { data, error } = await query;
     if (seq !== chatLoadSeq) return; // an older request must not erase newer rows
     if (error) { console.error('loadChat:', error.message, error.code); return; }
+    const rows = recentOnly ? (data || []).slice().reverse() : (data || []);
     const beforeSig = chatListSig(allChat);
-    // Merge, never blindly replace: a realtime row can arrive while this fetch
-    // is in flight, and replacing allChat would make it vanish on this device.
-    allChat = dedupeChatTemps(mergeChatMessages(allChat, data || [], chatRecentIds, chatDeletedIds));
+    if (recentOnly) {
+      const byId = new Map(allChat.map(m => [String(m.id), m]));
+      rows.forEach(m => {
+        if (m && m.id != null && !chatDeletedIds.has(String(m.id))) byId.set(String(m.id), m);
+      });
+      allChat = dedupeChatTemps(Array.from(byId.values())
+        .filter(m => !chatDeletedIds.has(String(m.id))).sort(chatMsgCompare));
+    } else {
+      // Merge, never blindly replace: a realtime row can arrive while this
+      // fetch is in flight, and replacing allChat would make it vanish.
+      allChat = dedupeChatTemps(mergeChatMessages(allChat, rows, chatRecentIds, chatDeletedIds));
+    }
     const unchanged = chatListSig(allChat) === beforeSig;
-    processChatForNotifications(allChat); // seeds ids on first load
+    // Seed notification ids only from a FULL load, never a recent-only one.
+    if (!recentOnly || notifSeeded) processChatForNotifications(allChat);
     if (unchanged) return; // nothing new: no render, no scroll
     // renderChat owns the scrolling: it follows the latest message only when
     // the user is at/near the bottom (or just sent), otherwise it leaves
@@ -1871,7 +1907,11 @@ async function loadChat() {
     renderChat();
   } finally {
     chatLoadInFlight = false;
-    if (chatLoadPending) { chatLoadPending = false; loadChat(); }
+    if (chatLoadPending) {
+      const againRecent = chatLoadPendingRecent;
+      chatLoadPending = false; chatLoadPendingRecent = true;
+      loadChat(againRecent);
+    }
   }
 }
 
@@ -2780,6 +2820,16 @@ function renderChat() {
   if (!el || !currentUser) return;
   const query = (document.getElementById('chat-search')?.value || '').toLowerCase();
   const msgs = query ? allChat.filter(m => m.message?.toLowerCase().includes(query) || m.author?.toLowerCase().includes(query)) : allChat;
+  // Defensive: remove any UNTRACKED empty-state node (e.g. the old static
+  // HTML copy) whenever real messages exist. The tracked empty node is
+  // removed by the desired-keys diff below. Runs before the unchanged-sig
+  // early return so a stray can never survive a no-change render.
+  if (msgs.length) {
+    const trackedEmpty = chatDomNodes.get('empty');
+    el.querySelectorAll(':scope > .empty').forEach(n => {
+      if (!trackedEmpty || trackedEmpty.el !== n) n.remove();
+    });
+  }
   const byId = new Map(allChat.map(m => [String(m.id), m]));
   // Desired items in order: date dividers + messages (or the empty state).
   const items = [];
@@ -2861,6 +2911,13 @@ function renderChat() {
     const row = document.getElementById('typing-row');
     if (row) row.remove();
   }
+  // Final sweep: nothing may live in the list except desired items and the
+  // typing row (stray nodes caused the stuck empty state + huge gap).
+  const keepEls = new Set();
+  desiredKeys.forEach(k => { const n = chatDomNodes.get(k); if (n) keepEls.add(n.el); });
+  Array.from(el.children).forEach(child => {
+    if (child.id !== 'typing-row' && !keepEls.has(child)) child.remove();
+  });
   chatLastRenderSig = renderSig;
   chatPrevItemKeys = desiredKeys;
   if (!query && (wasNearBottom || lastIsNewOwn)) {
@@ -3030,13 +3087,18 @@ function showTypingIndicator(user) {
   if (!el) return;
   const nearBottom = (el.scrollHeight - el.scrollTop - el.clientHeight) < 160;
   appendTypingBubble(el);
+  // Zero messages: renderChat owns empty-state vs typing-row exclusivity.
+  if (!allChat.length) renderChat();
   if (!wasVisible && nearBottom) forceChatScrollToBottom();
 }
 function hideTypingIndicator() {
+  const wasVisible = typingVisible;
   typingVisible = false; typingUser = null;
   clearTimeout(typingHideTimer); typingHideTimer = null;
   const row = document.getElementById('typing-row');
   if (row) row.remove();
+  // Typing stopped with zero messages: bring the empty state back.
+  if (wasVisible && !allChat.length) renderChat();
 }
 
 // ---------- Online status (broadcast only, nothing stored) ----------
@@ -3044,6 +3106,7 @@ function hideTypingIndicator() {
 // shows green dot + "Online" while fresh; grey dot + "Offline" after 20s
 // without a signal (10s grace after login so it does not flash wrong).
 let onlineLastSignalAt = 0, onlineHideTimer = null, onlineHeartbeatTimer = null, onlineStatusSince = 0;
+let lastSeenPersistedAt = 0;
 let lastSeenTickTimer = null;
 function lastSeenStorageKey(username) { return 'diary-last-seen-' + username; }
 function storedLastSeenAt(username) {
@@ -3134,7 +3197,12 @@ function onOnlineSignal(payload) {
   const other = (typeof otherDiaryUser === 'function') ? otherDiaryUser() : null;
   if (other && user !== other.username) return;
   onlineLastSignalAt = Date.now(); // receipt time (clock-safe); any device counts
-  try { localStorage.setItem(lastSeenStorageKey(user), String(onlineLastSignalAt)); } catch(e) {}
+  // Persist at most once a minute: a synchronous localStorage write on
+  // every 8s heartbeat is needless main-thread work while typing.
+  if (onlineLastSignalAt - lastSeenPersistedAt >= 60000) {
+    lastSeenPersistedAt = onlineLastSignalAt;
+    try { localStorage.setItem(lastSeenStorageKey(user), String(onlineLastSignalAt)); } catch(e) {}
+  }
   updateOnlineStatusUI();
   try { renderLastActive(); } catch(e) {}
   clearTimeout(onlineHideTimer);
