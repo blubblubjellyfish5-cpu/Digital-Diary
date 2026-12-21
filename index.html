@@ -1217,6 +1217,7 @@ const sb = createClient(SUPABASE_URL, SUPABASE_ANON_KEY);
 // New logins store the epoch and persist/multi-device normally after that.
 // For a future one-time clear of all logins, just bump this string.
 const SESSION_EPOCH = '2026-12-21-clear-v1';
+const BUILD_VERSION = '2026-12-21-1444';
 // Pure decision, unit-tested: only a session carrying the current epoch
 // may auto-login; missing/mismatched epoch (old login) is cleared.
 function sessionEpochValid(savedUser, epoch) {
@@ -1485,7 +1486,41 @@ document.addEventListener('visibilitychange', () => {
 window.addEventListener('focus', () => {
   onTabReturn();
   try { sendOnlineSignal(); } catch(e) {}
+  try { renderLastActive(); } catch(e) {}
+  try { checkForNewVersion(); } catch(e) {}
 });
+// ---------- Auto-update: both users always on the latest diary ----------
+// Periodically fetch own page (no-store) and compare BUILD_VERSION only.
+// Safe auto-reload when not in a call / typing / editing; else toast.
+let versionCheckAt = 0, versionToastShown = false;
+function parseBuildVersion(text) {
+  const m = String(text || '').match(/BUILD_VERSION\s*=\s*'([^']+)'/);
+  return m ? m[1] : null;
+}
+function isNewerVersion(remote, local) { return !!remote && !!local && remote > local; }
+function safeToAutoReload() {
+  if (typeof callState !== 'undefined' && callState !== 'idle') return false;
+  const ci = document.getElementById('chat-input');
+  if (ci && ci.value && ci.value.trim()) return false;
+  if (typeof noteUnsaved !== 'undefined' && Object.values(noteUnsaved).some(v => v)) return false;
+  const ae = document.activeElement;
+  if (ae && (ae.tagName === 'TEXTAREA' || (ae.tagName === 'INPUT' && ae.value))) return false;
+  return true;
+}
+async function checkForNewVersion() {
+  const now = Date.now();
+  if (now - versionCheckAt < 60000) return;
+  versionCheckAt = now;
+  try {
+    const res = await fetch(location.pathname + '?v=' + now, { cache: 'no-store' });
+    if (!res.ok) return;
+    const remote = parseBuildVersion(await res.text());
+    if (!isNewerVersion(remote, BUILD_VERSION)) return;
+    if (safeToAutoReload()) { location.reload(); return; }
+    if (!versionToastShown) { versionToastShown = true; toast('A new version is available. Refresh to update.', ''); }
+  } catch(e) {}
+}
+setInterval(() => { try { checkForNewVersion(); } catch(e) {} }, 5 * 60 * 1000);
 
 // ===================== UNSAVED CHANGES / BEFORE UNLOAD =====================
 function setupBeforeUnload() {
@@ -2052,14 +2087,15 @@ function renderLastActive() {
     // No heartbeat ever received on this device: still use the same
     // 'Last seen ...' wording as the synced status, from last_active.
     const fallbackTs = u.last_active ? new Date(u.last_active).getTime() : 0;
-    const isOnline = presence ? presence.online
-      : (!isOther && fallbackTs && (Date.now() - fallbackTs) < 5 * 60 * 1000);
+    const ownOnline = !isOther && !!currentUser &&
+      document.visibilityState === 'visible';
+    const isOnline = presence ? presence.online : ownOnline;
     const timeText = presence ? presence.text
-      : (isOther && fallbackTs && typeof formatLastSeen === 'function'
+      : ownOnline ? 'Online'
+      : (fallbackTs && typeof formatLastSeen === 'function'
           ? formatLastSeen(Date.now(), fallbackTs)
           : (u.last_active ? timeAgo(u.last_active) : 'Never'));
-    const dot = isOther
-      ? `<span class="la-dot ${isOnline ? 'la-dot-on' : 'la-dot-off'}"></span>` : '';
+    const dot = `<span class="la-dot ${isOnline ? 'la-dot-on' : 'la-dot-off'}"></span>`;
     return `<div class="la-pill ${isOnline ? 'la-online-ring' : ''}">
       <div class="avatar-sm" id="la-avatar-${u.username}">${u.username[0].toUpperCase()}</div>
       <div>
@@ -2503,7 +2539,7 @@ function onChatTyping(input) {
     if (!shouldBroadcastTyping(now, lastTypingSentAt, value, lastTypingValue)) return;
     if (!typingChannel || !typingChannelReady || !currentUser) return;
     lastTypingSentAt = now; lastTypingValue = value;
-    Promise.resolve(typingChannel.send({ type: 'broadcast', event: 'typing', payload: { user: currentUser.username } }))
+    Promise.resolve(typingChannel.send({ type: 'broadcast', event: 'typing', payload: { user: currentUser.username, ts: Date.now() } }))
       .catch(() => {});
   } catch(e) {}
 }
@@ -2586,7 +2622,7 @@ function dashboardPresence(username) {
   if (isOnlineFresh(now, last)) return { online: true, text: 'Online' };
   return { online: false, text: formatLastSeen(now, last) };
 }
-const ONLINE_HEARTBEAT_MS = 8000, ONLINE_EXPIRY_MS = 20000, ONLINE_GRACE_MS = 10000;
+const ONLINE_HEARTBEAT_MS = 8000, ONLINE_EXPIRY_MS = 30000, ONLINE_GRACE_MS = 10000;
 function onlineDisplayState(now, lastSignalAt, since, loggedIn) {
   if (!loggedIn) return 'hidden';
   if (isOnlineFresh(now, lastSignalAt)) return 'online';
@@ -2637,7 +2673,7 @@ function onOnlineSignal(payload) {
   if (!user || !currentUser || user === currentUser.username) return;
   const other = (typeof otherDiaryUser === 'function') ? otherDiaryUser() : null;
   if (other && user !== other.username) return;
-  onlineLastSignalAt = Date.now(); // any of their devices counts as online
+  onlineLastSignalAt = Date.now(); // receipt time (clock-safe); any device counts
   try { localStorage.setItem(lastSeenStorageKey(user), String(onlineLastSignalAt)); } catch(e) {}
   updateOnlineStatusUI();
   try { renderLastActive(); } catch(e) {}
@@ -3554,6 +3590,7 @@ let callRemoteCameraOn = true; // other side camera, via signal + track events
 let callFacingMode = 'user'; // user (front) | environment (back); front every new call
 let callRemoteFacingMode = 'user'; // other side's camera, via facing signal/metadata
 let callFlipBusy = false;
+let callFacingTimer = null; // periodic facing resend during video calls
 async function shaHex(text) {
   const buf = await crypto.subtle.digest('SHA-256', new TextEncoder().encode(text));
   return Array.from(new Uint8Array(buf)).map(b => b.toString(16).padStart(2, '0')).join('');
@@ -3667,6 +3704,10 @@ async function setupDiaryCall() {
   createDiaryPeer(2);
 }
 function wireDataConn(conn) {
+  conn.on('open', () => {
+    if (callType === 'video' && (callState === 'calling' || callState === 'connected'))
+      try { conn.send({ type: 'facing', facing: callFacingMode }); } catch(e) {}
+  });
   conn.on('data', msg => {
     if (!msg || !msg.type) return;
     if (msg.type === 'mute') {
@@ -3697,6 +3738,7 @@ function wireDataConn(conn) {
 function sendCallSignal(type, extra) {
   const payload = Object.assign({ type }, extra || {});
   if (dataConn && dataConn.open) { dataConn.send(payload); return; }
+  if (dataConn && !dataConn.open) { dataConn.on('open', () => { try { dataConn.send(payload); } catch(e) {} }); return; }
   if (diaryPeer && otherPeerId) {
     const conn = diaryPeer.connect(otherPeerId);
     dataConn = conn; wireDataConn(conn);
@@ -3707,6 +3749,18 @@ function nextCallFacingMode(mode) { return mode === 'environment' ? 'user' : 'en
 function callSelfMirrorTransform(mode) { return mode === 'environment' ? 'none' : 'scaleX(-1)'; }
 function callRemoteMirrorTransform(mode) { return mode === 'environment' ? 'none' : 'scaleX(-1)'; }
 function sendCallFacing() { sendCallSignal('facing', { facing: callFacingMode }); }
+function startCallFacingResend() {
+  stopCallFacingResend();
+  // Redundant facing every 3s: if one signal is lost (data channel not yet
+  // open at flip time), receiver corrects mirror within seconds.
+  callFacingTimer = setInterval(() => {
+    if (callType === 'video' && callState === 'connected') sendCallFacing();
+  }, 3000);
+}
+function stopCallFacingResend() {
+  if (callFacingTimer) clearInterval(callFacingTimer);
+  callFacingTimer = null;
+}
 function callVideoConstraints(facing, exact) {
   return {
     facingMode: exact ? { exact: facing } : facing,
@@ -4017,6 +4071,7 @@ function showCallNotHere() {
 // Declined / ended / failed: show the result on the call screen briefly,
 // then close. No popup.
 function showCallEndStatus(text) {
+  stopCallFacingResend();
   if (callState === 'idle' || callState === 'ending') return;
   callState = 'ending'; // set before closing so close handlers stay quiet
   stopCallVibrate();
@@ -4129,6 +4184,7 @@ function wireMediaCall(call) {
     if (callType === 'video') {
       sendCallSignal('camera', { on: callCameraOn, facing: callFacingMode });
       sendCallFacing();
+      startCallFacingResend();
     }
   });
   call.on('close', () => {
@@ -4177,6 +4233,7 @@ function stopCallVibrate() {
   if (navigator.vibrate) navigator.vibrate(0);
 }
 function resetCallUI(state) {
+  stopCallFacingResend();
   stopCallVibrate();
   stopCallTimer();
   if (callEndTimer) { clearTimeout(callEndTimer); callEndTimer = null; }
