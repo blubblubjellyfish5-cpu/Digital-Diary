@@ -573,7 +573,10 @@ body.chat-open .main-content{overflow:hidden;}
 .ig-chat-header .avatar{width:38px;height:38px;font-size:15px;}
 .ig-chat-name{font-size:15px;color:#000;}
 [data-theme="dark"] .ig-chat-name{color:#fff;}
-.ig-chat-sub{font-size:11px;color:#737373;}
+.ig-chat-sub{font-size:11px;color:#737373;min-height:14px;display:flex;align-items:center;gap:5px;}
+.ig-chat-sub .online-dot-sm{width:8px;height:8px;border-radius:50%;background:#22c55e;flex-shrink:0;}
+.ig-chat-sub.is-online{color:#16a34a;font-weight:600;}
+[data-theme="dark"] .ig-chat-sub.is-online{color:#4ade80;}
 .ig-call-btn{width:40px;height:40px;background:none;color:#000;font-size:21px;display:flex;align-items:center;justify-content:center;}
 [data-theme="dark"] .ig-call-btn{color:#fff;}
 .chat-messages{flex:1;min-height:0;overflow-y:auto;overflow-x:hidden;overscroll-behavior:contain;-webkit-overflow-scrolling:touch;background:#fff;padding:14px 14px 10px;scrollbar-width:none;}
@@ -871,7 +874,7 @@ body.chat-open .chat-container{margin:0;}
             <button class="ig-back-btn" onclick="showPage('home')" aria-label="Back">‹</button>
             <div class="ig-profile" id="ig-profile" onclick="toggleWallpaperMenu(event)" title="Chat options">
               <div class="avatar" id="ig-chat-avatar">?</div>
-              <div><div class="ig-chat-name" id="ig-chat-name">Chat</div><div class="ig-chat-sub">Diary</div></div>
+              <div><div class="ig-chat-name" id="ig-chat-name">Chat</div><div class="ig-chat-sub" id="ig-chat-sub"></div></div>
             </div>
             <button class="ig-call-btn" id="ig-call-btn" onclick="startDiaryCall('voice')" title="Voice call" aria-label="Voice call"><svg width="25" height="25" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M22 16.92v3a2 2 0 0 1-2.18 2 19.79 19.79 0 0 1-8.63-3.07 19.5 19.5 0 0 1-6-6A19.79 19.79 0 0 1 2.08 4.18 2 2 0 0 1 4.06 2h3a2 2 0 0 1 2 1.72c.13.96.36 1.9.7 2.81a2 2 0 0 1-.45 2.11L8.09 9.91a16 16 0 0 0 6 6l1.27-1.27a2 2 0 0 1 2.11-.45c.91.34 1.85.57 2.81.7A2 2 0 0 1 22 16.92z"/></svg></button>
             <button class="ig-call-btn ig-video-btn" id="ig-video-btn" onclick="startDiaryCall('video')" title="Video call" aria-label="Video call"><svg width="27" height="27" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><rect x="2.5" y="6" width="13" height="12" rx="3"/><path d="m15.5 10.5 6-3.5v10l-6-3.5"/></svg></button>
@@ -1326,6 +1329,7 @@ function logout() {
   sessionStorage.removeItem('diary_user');
   currentUser = null;
   hideTypingIndicator();
+  stopOnlineStatus();
   lastTypingSentAt = 0; lastTypingValue = '';
   realtimeChannels.forEach(c => sb.removeChannel(c));
   realtimeChannels = [];
@@ -1460,9 +1464,17 @@ function onTabReturn() {
   resetInactivity();
 }
 document.addEventListener('visibilitychange', () => {
-  if (document.visibilityState === 'visible') onTabReturn();
+  if (document.visibilityState === 'visible') {
+    onTabReturn();
+    try { startOnlineHeartbeat(); } catch(e) {} // immediate signal + resume 8s heartbeat
+  } else {
+    try { stopOnlineHeartbeat(); } catch(e) {} // background tab = not online
+  }
 });
-window.addEventListener('focus', onTabReturn);
+window.addEventListener('focus', () => {
+  onTabReturn();
+  try { sendOnlineSignal(); } catch(e) {}
+});
 
 // ===================== UNSAVED CHANGES / BEFORE UNLOAD =====================
 function setupBeforeUnload() {
@@ -1651,7 +1663,16 @@ function setupRealtime() {
         .on('broadcast', { event: 'typing' }, ({ payload }) => {
           try { onTypingSignal(payload); } catch(e) {}
         })
-        .subscribe((status) => { typingChannelReady = (status === 'SUBSCRIBED'); });
+        .on('broadcast', { event: 'online' }, ({ payload }) => {
+          try { onOnlineSignal(payload); } catch(e) {}
+        })
+        .subscribe((status) => {
+          typingChannelReady = (status === 'SUBSCRIBED');
+          try {
+            if (typingChannelReady) startOnlineHeartbeat(); // immediate on login
+            else stopOnlineHeartbeat();
+          } catch(e) {}
+        });
       realtimeChannels.push(typingChannel);
     }
   } catch (e) { typingChannel = null; typingChannelReady = false; }
@@ -2495,6 +2516,63 @@ function hideTypingIndicator() {
   if (row) row.remove();
 }
 
+// ---------- Online status (broadcast only, nothing stored) ----------
+// 8-second heartbeat while logged in with the tab visible; the other side
+// shows "Online" until 20s pass without a signal, then shows nothing.
+let onlineLastSignalAt = 0, onlineHideTimer = null, onlineHeartbeatTimer = null;
+const ONLINE_HEARTBEAT_MS = 8000, ONLINE_EXPIRY_MS = 20000;
+function isOnlineFresh(now, lastSignalAt) {
+  return !!lastSignalAt && (now - lastSignalAt) <= ONLINE_EXPIRY_MS;
+}
+function shouldSendOnline(loggedIn, visible, channelReady) {
+  return !!(loggedIn && visible && channelReady);
+}
+function sendOnlineSignal() {
+  try {
+    if (!shouldSendOnline(!!currentUser, document.visibilityState === 'visible',
+        !!(typingChannel && typingChannelReady))) return false;
+    Promise.resolve(typingChannel.send({ type: 'broadcast', event: 'online', payload: { user: currentUser.username } }))
+      .catch(() => {});
+    return true;
+  } catch(e) { return false; }
+}
+function startOnlineHeartbeat() {
+  stopOnlineHeartbeat();
+  if (!currentUser) return;
+  sendOnlineSignal(); // immediate
+  onlineHeartbeatTimer = setInterval(sendOnlineSignal, ONLINE_HEARTBEAT_MS);
+}
+function stopOnlineHeartbeat() {
+  clearInterval(onlineHeartbeatTimer); onlineHeartbeatTimer = null;
+}
+function onOnlineSignal(payload) {
+  const user = payload && payload.user;
+  if (!user || !currentUser || user === currentUser.username) return;
+  const other = (typeof otherDiaryUser === 'function') ? otherDiaryUser() : null;
+  if (other && user !== other.username) return;
+  onlineLastSignalAt = Date.now(); // any of their devices counts as online
+  updateOnlineStatusUI();
+  clearTimeout(onlineHideTimer);
+  onlineHideTimer = setTimeout(updateOnlineStatusUI, ONLINE_EXPIRY_MS + 50);
+}
+function updateOnlineStatusUI() {
+  const el = document.getElementById('ig-chat-sub');
+  if (!el) return;
+  if (currentUser && isOnlineFresh(Date.now(), onlineLastSignalAt)) {
+    el.classList.add('is-online');
+    el.innerHTML = '<span class="online-dot-sm"></span><span>Online</span>';
+  } else {
+    el.classList.remove('is-online');
+    el.innerHTML = ''; // offline: show nothing (no "Offline", no last seen)
+  }
+}
+function stopOnlineStatus() {
+  stopOnlineHeartbeat();
+  clearTimeout(onlineHideTimer); onlineHideTimer = null;
+  onlineLastSignalAt = 0;
+  updateOnlineStatusUI();
+}
+
 async function sendMessage() {
   const input = document.getElementById('chat-input');
   const message = input.value.trim();
@@ -2814,6 +2892,7 @@ function showPage(name) {
     renderChat();
     forceChatScrollToBottom();
     startWallpaperPolling();
+    try { sendOnlineSignal(); updateOnlineStatusUI(); } catch(e) {}
   }
 }
 
@@ -2893,6 +2972,7 @@ function updateIgChatHeader() {
   if (!nameEl) return;
   nameEl.textContent = other ? other.username : 'Chat';
   if (other) setAvatarEl(document.getElementById('ig-chat-avatar'), other.username);
+  if (typeof updateOnlineStatusUI === 'function') updateOnlineStatusUI();
 }
 function chatDateKey(d) { const x = new Date(d); return x.getFullYear() + '-' + x.getMonth() + '-' + x.getDate(); }
 function chatDateLabel(d) {
