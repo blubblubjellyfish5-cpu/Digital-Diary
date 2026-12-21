@@ -592,7 +592,7 @@ body.chat-open .main-content{overflow:hidden;}
 [data-theme="dark"] .ig-chat-sub.is-online{color:#4ade80;}
 .ig-call-btn{width:40px;height:40px;background:none;color:#000;font-size:21px;display:flex;align-items:center;justify-content:center;}
 [data-theme="dark"] .ig-call-btn{color:#fff;}
-.chat-messages{flex:1;min-height:0;overflow-y:auto;overflow-x:hidden;overscroll-behavior:contain;-webkit-overflow-scrolling:touch;background:#fff;padding:14px 14px 10px;scrollbar-width:none;}
+.chat-messages{flex:1;min-height:0;overflow-y:auto;overflow-x:hidden;overscroll-behavior:contain;-webkit-overflow-scrolling:touch;background:#fff;padding:14px 14px 10px;scrollbar-width:none;scroll-behavior:auto;overflow-anchor:none;}
 .chat-messages::-webkit-scrollbar{display:none;}
 [data-theme="dark"] .chat-messages{background:#000;}
 .chat-msg,.chat-msg-wrap{min-width:0;max-width:100%;}
@@ -606,7 +606,7 @@ body.chat-open .main-content{overflow:hidden;}
 .chat-bubble .msg-time{font-size:10px;color:#8e8e8e;}
 .chat-msg.own .chat-bubble .msg-time{color:rgba(255,255,255,.75);}
 .chat-bubble{width:fit-content;}
-.msg-photo{width:auto;max-width:min(320px,100%);max-height:420px;height:auto;object-fit:contain;}
+.msg-photo{width:auto;max-width:min(320px,100%);max-height:420px;height:auto;object-fit:contain;background:rgba(128,128,128,.12);}
 .msg-quote{max-width:100%;}
 @keyframes msgFlash{0%,60%{box-shadow:0 0 0 3px rgba(232,131,122,.95),0 0 22px rgba(232,131,122,.75);}100%{box-shadow:none;}}
 .chat-bubble.msg-flash{animation:msgFlash 1.6s ease-out;}
@@ -668,7 +668,7 @@ body.chat-open .chat-container{flex:1;height:auto;min-height:0;width:100%;max-wi
 .chat-messages.has-wallpaper{background:transparent !important;}
 .chat-messages.has-wallpaper .chat-date-divider span{text-shadow:0 1px 6px rgba(0,0,0,.55);}
 /* Wallpaper sits on its own layer so blur/opacity don't affect messages */
-.chat-wallpaper-layer{position:absolute;inset:0;z-index:0;pointer-events:none;background-size:cover;background-position:center;background-repeat:no-repeat;transform:scale(1.05);display:none;}
+.chat-wallpaper-layer{position:absolute;inset:0;z-index:0;pointer-events:none;background-size:cover;background-position:center;background-repeat:no-repeat;transform:scale(1.05);display:none;contain:strict;will-change:transform;}
 .chat-wallpaper-layer.on{display:block;}
 .chat-container>.ig-chat-header,.chat-container>.chat-select-bar,.chat-container>.chat-messages,.chat-container>.reply-preview,.chat-container>.chat-input-wrap{position:relative;z-index:1;}
 .wallpaper-slider-row{padding:12px 18px 4px;border-top:1px solid rgba(128,128,128,.25);}
@@ -1226,7 +1226,7 @@ const sb = createClient(SUPABASE_URL, SUPABASE_ANON_KEY);
 // New logins store the epoch and persist/multi-device normally after that.
 // For a future one-time clear of all logins, just bump this string.
 const SESSION_EPOCH = '2026-12-21-clear-v1';
-const BUILD_VERSION = '2026-12-21-1758';
+const BUILD_VERSION = '2026-12-21-1853';
 // Pure decision, unit-tested: only a session carrying the current epoch
 // may auto-login; missing/mismatched epoch (old login) is cleared.
 function sessionEpochValid(savedUser, epoch) {
@@ -1253,6 +1253,7 @@ let chatRecentIds = new Map();
 const realtimeDeviceSuffix = Math.random().toString(36).slice(2, 10);
 
 // Chat select mode
+let chatAvatarVersion = 0; // bumped on profile-pic change so chat avatars refresh once
 let chatSelectMode = false;
 let chatSelected = new Set();
 
@@ -1703,8 +1704,14 @@ async function loadProfilePic(username) {
 async function setAvatarEl(el, username) {
   if (!el) return;
   const url = await loadProfilePic(username);
+  // Skip the DOM write (and image re-decode) when this element already
+  // shows exactly this avatar. Chat renders used to reset every avatar
+  // on every message, which was a big part of the send lag.
+  const key = String(username || '') + '|' + (url || '') + '|' + chatAvatarVersion;
+  if (el.dataset && el.dataset.avatarKey === key) return;
+  if (el.dataset) el.dataset.avatarKey = key;
   if (url) {
-    el.innerHTML = `<img src="${url}" alt="${esc(username)}" style="width:100%;height:100%;object-fit:cover;border-radius:50%;"/>`;
+    el.innerHTML = `<img src="${url}" alt="${esc(username)}" loading="lazy" decoding="async" style="width:100%;height:100%;object-fit:cover;border-radius:50%;"/>`;
   } else {
     el.textContent = username ? username[0].toUpperCase() : '?';
   }
@@ -1722,6 +1729,7 @@ async function uploadAvatar(input) {
   const { error } = await sb.storage.from('profile-pictures').upload(path, file, { upsert: true, contentType: file.type });
   if (error) { console.error(error); toast('Upload failed', 'error'); return; }
   profilePicCache[currentUser.username] = null;
+  chatAvatarVersion++;
   await loadProfilePic(currentUser.username);
   setAvatarEl(document.getElementById('sidebar-avatar'), currentUser.username);
   setAvatarEl(document.getElementById('settings-avatar'), currentUser.username);
@@ -1765,38 +1773,106 @@ function mergeChatMessages(existing, incoming, recentIds, deletedIds, now) {
     String(a.created_at || '').localeCompare(String(b.created_at || '')) ||
     String(a.id).localeCompare(String(b.id)));
 }
+function chatMsgCompare(a, b) {
+  return String(a.created_at || '').localeCompare(String(b.created_at || '')) ||
+    String(a.id).localeCompare(String(b.id));
+}
+// Signature of the fields that affect rendering; used to skip work when a
+// poll/realtime reconcile brought nothing new.
+function chatMsgDataSig(m) {
+  return [m.id, m.author, m.message || '', m.image_path || '', m.reaction || '',
+    m.reply_to || '', m.created_at || '', m._temp ? 't' : '', m._localUrl ? 'l' : ''].join('\u0001');
+}
+function chatListSig(list) { return (list || []).map(chatMsgDataSig).join('\u0002'); }
+function chatHasImage(m) { return !!(m && (m.image_path || m._localUrl)); }
+// An optimistic (temp) message and its real server row must never both
+// show: drop the temp when a matching real own message is present.
+function dedupeChatTemps(list) {
+  if (!list.some(m => m._temp)) return list;
+  const keyOf = m => [m.author, m.message || '', String(m.reply_to || ''), chatHasImage(m) ? 1 : 0].join('\u0001');
+  const realCount = {};
+  list.forEach(m => { if (!m._temp) realCount[keyOf(m)] = (realCount[keyOf(m)] || 0) + 1; });
+  const removed = {};
+  return list.filter(m => {
+    if (!m._temp) return true;
+    const k = keyOf(m);
+    // Remove only as many temps as there are matching real rows, so
+    // sending the same text twice does not flicker the second bubble.
+    if ((removed[k] || 0) < (realCount[k] || 0)) { removed[k] = (removed[k] || 0) + 1; return false; }
+    return true;
+  });
+}
 function appendChatMessage(message) {
   if (!message || message.id == null) return false;
   chatDeletedIds.delete(String(message.id));
   chatRecentIds.set(String(message.id), Date.now());
-  const before = allChat.length;
-  allChat = mergeChatMessages(allChat, [message], chatRecentIds, chatDeletedIds);
-  return allChat.length !== before;
+  const beforeSig = chatListSig(allChat);
+  // NOTE: this must NOT go through mergeChatMessages with [message] as the
+  // "incoming" set — that merge treats incoming as authoritative and drops
+  // every existing row that is not in it (except 30s-recent ones), so the
+  // chat visibly collapsed to a few messages on every send/realtime event
+  // and then rebuilt when the follow-up fetch landed. That collapse +
+  // rebuild was the send lag and scroll jumping.
+  const idx = allChat.findIndex(m => String(m.id) === String(message.id));
+  if (idx >= 0) allChat[idx] = { ...allChat[idx], ...message };
+  else allChat.push(message);
+  allChat = dedupeChatTemps(allChat).sort(chatMsgCompare);
+  return chatListSig(allChat) !== beforeSig;
+}
+function removeChatMessageLocal(id) {
+  allChat = allChat.filter(m => String(m.id) !== String(id));
+}
+let chatReconcileTimer = null;
+// Realtime payloads are already rendered; a full fetch is only a safety
+// reconcile, so coalesce it instead of fetching after every event.
+function scheduleChatReconcile() {
+  clearTimeout(chatReconcileTimer);
+  chatReconcileTimer = setTimeout(() => { if (currentUser) loadChat(); }, 2000);
 }
 function startChatPolling() {
   stopChatPolling();
   // Realtime can be suspended when Android backgrounds a WebView/tab. A light
   // poll is the safety net so every logged-in device converges on same chat.
-  chatPollTimer = setInterval(() => { if (currentUser) loadChat(); }, 5000);
+  // Hidden tabs skip it: returning to the tab already triggers loadChat.
+  chatPollTimer = setInterval(() => {
+    if (!currentUser) return;
+    // Hidden tab: poll at most once a minute (notification safety net);
+    // visible: every 5s. Unchanged results cost no render either way.
+    if (document.visibilityState !== 'visible' && Date.now() - lastChatPollAt < 60000) return;
+    lastChatPollAt = Date.now();
+    loadChat();
+  }, 5000);
 }
 function stopChatPolling() {
   if (chatPollTimer) clearInterval(chatPollTimer);
   chatPollTimer = null;
 }
+let chatLoadInFlight = false, chatLoadPending = false, lastChatPollAt = 0;
 async function loadChat() {
-  const seq = ++chatLoadSeq;
-  const { data, error } = await sb.from('chat_messages').select('*').order('created_at', { ascending: true });
-  if (seq !== chatLoadSeq) return; // an older request must not erase newer rows
-  if (error) { console.error('loadChat:', error.message, error.code); return; }
-  // Merge, never blindly replace: a realtime row can arrive while this fetch
-  // is in flight, and replacing allChat would make it vanish on this device.
-  allChat = mergeChatMessages(allChat, data || [], chatRecentIds, chatDeletedIds);
-  processChatForNotifications(allChat);
-  // renderChat owns the scrolling: it lands on the latest message when the
-  // user is at/near the bottom (or the newest message is their own) and
-  // otherwise keeps their reading position. showPage('chat') force-scrolls
-  // when the chat page is opened.
-  renderChat();
+  // Coalesce overlapping calls (poll + focus + realtime reconcile) into
+  // one in-flight fetch plus at most one trailing re-run.
+  if (chatLoadInFlight) { chatLoadPending = true; return; }
+  chatLoadInFlight = true;
+  try {
+    const seq = ++chatLoadSeq;
+    const { data, error } = await sb.from('chat_messages').select('*').order('created_at', { ascending: true });
+    if (seq !== chatLoadSeq) return; // an older request must not erase newer rows
+    if (error) { console.error('loadChat:', error.message, error.code); return; }
+    const beforeSig = chatListSig(allChat);
+    // Merge, never blindly replace: a realtime row can arrive while this fetch
+    // is in flight, and replacing allChat would make it vanish on this device.
+    allChat = dedupeChatTemps(mergeChatMessages(allChat, data || [], chatRecentIds, chatDeletedIds));
+    const unchanged = chatListSig(allChat) === beforeSig;
+    processChatForNotifications(allChat); // seeds ids on first load
+    if (unchanged) return; // nothing new: no render, no scroll
+    // renderChat owns the scrolling: it follows the latest message only when
+    // the user is at/near the bottom (or just sent), otherwise it leaves
+    // their reading position untouched. showPage('chat') force-scrolls on open.
+    renderChat();
+  } finally {
+    chatLoadInFlight = false;
+    if (chatLoadPending) { chatLoadPending = false; loadChat(); }
+  }
 }
 
 async function loadMails() {
@@ -1961,11 +2037,11 @@ function setupRealtime() {
       // Render the payload immediately on this device; the fetch below then
       // reconciles reactions/replies without being able to erase the row.
       if (appendChatMessage(payload && payload.new)) renderChat();
-      await loadChat();
+      scheduleChatReconcile();
     })
     .on('postgres_changes', { event: 'UPDATE', schema: 'public', table: 'chat_messages' }, async (payload) => {
-      if (payload && payload.new) { appendChatMessage(payload.new); renderChat(); }
-      await loadChat();
+      if (payload && payload.new && appendChatMessage(payload.new)) renderChat();
+      scheduleChatReconcile();
     })
     .on('postgres_changes', { event: 'DELETE', schema: 'public', table: 'chat_messages' }, async (payload) => {
       chatDeletedIds.add(String(payload.old.id));
@@ -2355,7 +2431,7 @@ function renderLastActive() {
   if (!el) return;
   if (currentUser && typeof ensureLastSeenTick === 'function') ensureLastSeenTick();
   if (!allUsers.length) { el.innerHTML = '<span style="font-size:12px;color:var(--text3)">No users yet</span>'; return; }
-  el.innerHTML = allUsers.map(u => {
+  const html = allUsers.map(u => {
     // Other user: synced with the 8s heartbeat (Online / Last seen ...).
     // Own pill (and never-seen fallback): existing last_active behaviour.
     const presence = (currentUser && u.username !== currentUser.username &&
@@ -2381,6 +2457,10 @@ function renderLastActive() {
       </div>
     </div>`;
   }).join('');
+  const laKey = html + '|av' + chatAvatarVersion;
+  if (el.dataset.laHtml === laKey && el.children.length) return; // unchanged: no DOM churn
+  el.dataset.laHtml = laKey;
+  el.innerHTML = html;
   allUsers.forEach(u => setAvatarEl(document.getElementById('la-avatar-' + u.username), u.username));
 }
 
@@ -2601,59 +2681,76 @@ async function deleteReply(replyId, updateId) {
 function forceChatScrollToBottom() {
   const el = document.getElementById('chat-messages');
   if (!el) return;
-  const apply = () => { el.scrollTop = el.scrollHeight; };
-  // Apply immediately, again after the next layout passes (double rAF), and
-  // via timeouts as a fallback for slow layout / avatar image loads.
-  apply();
-  requestAnimationFrame(() => {
-    requestAnimationFrame(apply);
-  });
-  setTimeout(apply, 80);
-  setTimeout(apply, 300);
+  // Instant, once now and once after the next layout. The old version also
+  // re-scrolled at 80ms and 300ms, which visibly yanked the list around.
+  el.scrollTop = el.scrollHeight;
+  requestAnimationFrame(() => { el.scrollTop = el.scrollHeight; });
 }
 
 function scrollChatToBottom() {
   forceChatScrollToBottom();
 }
 
-async function renderChat() {
-  const el = document.getElementById('chat-messages');
-  if (!el) return;
-  const query = (document.getElementById('chat-search')?.value || '').toLowerCase();
-  const msgs = query ? allChat.filter(m => m.message?.toLowerCase().includes(query) || m.author?.toLowerCase().includes(query)) : allChat;
-  if (!msgs.length) {
-    el.innerHTML = '<div class="empty"><div class="icon">💬</div><p>Start the conversation!</p></div>';
-    if (typingVisible && !query) { el.innerHTML = ''; appendTypingBubble(el); }
-    return;
-  }
-  // Capture scroll state BEFORE rebuilding the list, so a re-render (e.g. a
-  // realtime arrival) only follows the conversation if the user is already
-  // near the bottom — or the newest message is their own. Otherwise their
-  // reading position is restored instead of yanking them to the bottom.
-  const prevScrollTop = el.scrollTop;
-  const wasNearBottom = (el.scrollHeight - el.scrollTop - el.clientHeight) < 140;
-  const lastIsOwn = !!(msgs.length && currentUser && msgs[msgs.length - 1].author === currentUser.username);
-  el.innerHTML = '';
-  updateIgChatHeader();
-  let lastDateKey = '';
-  for (let i = 0; i < msgs.length; i++) {
-    const dk = chatDateKey(msgs[i].created_at);
-    if (dk !== lastDateKey && !query) {
-      lastDateKey = dk;
-      const dd = document.createElement('div');
-      dd.className = 'chat-date-divider';
-      dd.innerHTML = `<span>${chatDateLabel(msgs[i].created_at)}</span>`;
-      el.appendChild(dd);
+// ---------- Incremental chat rendering ----------
+// renderChat used to wipe the whole list (innerHTML='') and rebuild every
+// message + avatar on EVERY send, realtime event and 5s poll. Now nodes
+// are keyed by message id and only created/updated/removed when their
+// rendered signature actually changes; an unchanged render touches zero
+// DOM nodes and never scrolls.
+let chatDomNodes = new Map(); // item key -> { el, sig }
+let chatLastRenderSig = '';
+let chatPrevItemKeys = new Set();
+let chatRenderStats = { created: 0, updated: 0, removed: 0, moved: 0, skipped: 0 };
+let chatPhotoDims = null;
+function chatPhotoDimsCache() {
+  if (chatPhotoDims) return chatPhotoDims;
+  try { chatPhotoDims = JSON.parse(localStorage.getItem('diary-photo-dims') || '{}') || {}; }
+  catch(e) { chatPhotoDims = {}; }
+  return chatPhotoDims;
+}
+// Remember each photo's natural size so later renders reserve its exact
+// space (no reflow/scroll shift when the image decodes).
+function chatPhotoLoaded(img) {
+  try {
+    const path = img && img.dataset ? img.dataset.path : '';
+    if (path && img.naturalWidth && img.naturalHeight) {
+      const c = chatPhotoDimsCache();
+      const v = img.naturalWidth + 'x' + img.naturalHeight;
+      if (c[path] !== v) {
+        c[path] = v;
+        const keys = Object.keys(c);
+        if (keys.length > 300) delete c[keys[0]];
+        try { localStorage.setItem('diary-photo-dims', JSON.stringify(c)); } catch(e) {}
+      }
     }
-    const m = msgs[i];
-    const isOwn = m.author === currentUser.username;
-    const isGroupStart = i === 0 || msgs[i - 1].author !== m.author;
-    const isGroupEnd = i === msgs.length - 1 || msgs[i + 1].author !== m.author;
-    const div = document.createElement('div');
-    div.className = 'chat-msg' + (isOwn ? ' own' : '') + (isGroupEnd ? ' last' : '') + (!isGroupStart ? ' grp' : '') + (m.reaction ? ' has-reaction' : '');
-    div.id = `chat-msg-${m.id}`;
-    const selectedHighlight = (isOwn && chatSelectMode && chatSelected.has(m.id)) ? 'outline:2px solid var(--accent4);outline-offset:2px;border-radius:16px;' : '';
-    const menuHTML = `
+    const el = document.getElementById('chat-messages');
+    if (el && (el.scrollHeight - el.scrollTop - el.clientHeight) < 220) {
+      el.scrollTop = el.scrollHeight; // was following the bottom: stay there
+    }
+  } catch(e) {}
+}
+function chatPhotoImgHTML(m) {
+  if (m._localUrl) {
+    return `<img class="msg-photo" src="${m._localUrl}" alt="photo" decoding="async"/>`;
+  }
+  if (!m.image_path) return '';
+  const dims = chatPhotoDimsCache()[m.image_path];
+  let style = '';
+  if (dims) {
+    const parts = String(dims).split('x');
+    const w = parseInt(parts[0], 10), h = parseInt(parts[1], 10);
+    if (w > 0 && h > 0) style = ` style="width:min(${w}px,320px,100%);aspect-ratio:${w}/${h};"`;
+  }
+  return `<img class="msg-photo" src="${chatPhotoUrl(m.image_path)}" alt="photo" loading="lazy" decoding="async" data-path="${esc(m.image_path)}" onload="chatPhotoLoaded(this)"${style} onclick="viewChatPhoto('${m.image_path}')"/>`;
+}
+function fillChatMsgNode(div, m, isGroupStart, isGroupEnd, byId) {
+  const isOwn = !!(currentUser && m.author === currentUser.username);
+  div.className = 'chat-msg' + (isOwn ? ' own' : '') + (isGroupEnd ? ' last' : '') + (!isGroupStart ? ' grp' : '') + (m.reaction ? ' has-reaction' : '');
+  div.id = `chat-msg-${m.id}`;
+  const selectedHighlight = (isOwn && chatSelectMode && chatSelected.has(m.id)) ? 'outline:2px solid var(--accent4);outline-offset:2px;border-radius:16px;' : '';
+  // Optimistic (not yet saved) messages get no menu: react/reply/delete
+  // need a real server id.
+  const menuHTML = m._temp ? '' : `
       <button class="chat-msg-menu-btn" onclick="toggleChatMsgMenu(event,'menu-${m.id}')">⋮</button>
       <div class="chat-msg-dropdown" id="menu-${m.id}">
         <button class="chat-msg-dropdown-item" onclick="event.stopPropagation();closeChatMsgMenu('menu-${m.id}');openReactionBar('${m.id}')">😊 React</button>
@@ -2661,36 +2758,115 @@ async function renderChat() {
         ${isOwn ? (!chatSelectMode ? `<button class="chat-msg-dropdown-item" onclick="enterSelectAndCheck('${m.id}')">☑ Select</button>` : `<button class="chat-msg-dropdown-item" onclick="checkMsgFromMenu('${m.id}')">☑ Select this</button>`) : ''}
         ${isOwn ? `<button class="chat-msg-dropdown-item danger" onclick="closeChatMsgMenu('menu-${m.id}');confirmDeleteSingleMessage('${m.id}')">🗑️ Delete</button>` : ''}
       </div>`;
-    // Checkbox in select mode
-    const checkboxHTML = (isOwn && chatSelectMode) ? `<input type="checkbox" class="chat-select-cb" data-id="${m.id}" onchange="onChatSelect(this)" style="margin:0 4px;accent-color:var(--accent4);width:16px;height:16px;cursor:pointer;align-self:center;" ${chatSelected.has(m.id) ? 'checked' : ''}/>` : '';
-    div.innerHTML = `
+  const checkboxHTML = (isOwn && chatSelectMode && !m._temp) ? `<input type="checkbox" class="chat-select-cb" data-id="${m.id}" onchange="onChatSelect(this)" style="margin:0 4px;accent-color:var(--accent4);width:16px;height:16px;cursor:pointer;align-self:center;" ${chatSelected.has(m.id) ? 'checked' : ''}/>` : '';
+  div.innerHTML = `
       <div class="chat-msg-wrap">
-        ${isOwn && chatSelectMode ? checkboxHTML : ''}
+        ${checkboxHTML}
         <div class="avatar" id="chat-avatar-${m.id}" style="width:30px;height:30px;font-size:12px;flex-shrink:0;">${m.author[0].toUpperCase()}</div>
         <div class="chat-bubble" data-msg-id="${m.id}" style="${selectedHighlight}" ondblclick="openReactionBar('${m.id}', this)" title="Double-tap to react">
           ${!isOwn && isGroupStart ? `<div class="msg-author">${esc(m.author)}</div>` : ''}
-          ${quoteHTML(m)}
-          ${m.image_path ? `<img class="msg-photo" src="${chatPhotoUrl(m.image_path)}" alt="photo" loading="lazy" onclick="viewChatPhoto('${m.image_path}')"/>` : ''}
+          ${quoteHTML(m, byId)}
+          ${chatPhotoImgHTML(m)}
           ${m.message ? `<div class="msg-text">${esc(m.message)}</div>` : ''}
           <div class="msg-time">${chatTimeLabel(m.created_at)}</div>
           ${m.reaction ? `<div class="msg-reaction">${esc(m.reaction)}</div>` : ''}
         </div>
         ${menuHTML}
       </div>`;
-    el.appendChild(div);
-    setAvatarEl(document.getElementById(`chat-avatar-${m.id}`), m.author);
-  }
-  if (typingVisible && !query) appendTypingBubble(el);
-  // Only auto-scroll if not in search mode: follow the conversation when the
-  // user was near the bottom or the newest message is their own; otherwise
-  // restore their previous reading position.
-  if (!query) {
-    if (wasNearBottom || lastIsOwn) {
-      forceChatScrollToBottom();
-    } else {
-      el.scrollTop = prevScrollTop;
+  setAvatarEl(div.querySelector('.avatar'), m.author);
+}
+function renderChat() {
+  const el = document.getElementById('chat-messages');
+  if (!el || !currentUser) return;
+  const query = (document.getElementById('chat-search')?.value || '').toLowerCase();
+  const msgs = query ? allChat.filter(m => m.message?.toLowerCase().includes(query) || m.author?.toLowerCase().includes(query)) : allChat;
+  const byId = new Map(allChat.map(m => [String(m.id), m]));
+  // Desired items in order: date dividers + messages (or the empty state).
+  const items = [];
+  if (!msgs.length) {
+    if (!(typingVisible && !query)) items.push({ key: 'empty', sig: 'empty', empty: true });
+  } else {
+    let lastDateKey = '';
+    for (let i = 0; i < msgs.length; i++) {
+      const m = msgs[i];
+      const dk = chatDateKey(m.created_at);
+      if (dk !== lastDateKey && !query) {
+        lastDateKey = dk;
+        const label = chatDateLabel(m.created_at);
+        items.push({ key: 'date:' + dk, sig: 'date|' + label, dateLabel: label });
+      }
+      const isOwn = m.author === currentUser.username;
+      const isGroupStart = i === 0 || msgs[i - 1].author !== m.author;
+      const isGroupEnd = i === msgs.length - 1 || msgs[i + 1].author !== m.author;
+      const quoted = m.reply_to ? byId.get(String(m.reply_to)) : null;
+      const sig = chatMsgDataSig(m) + '|' + (isOwn ? 1 : 0) + (isGroupStart ? 1 : 0) + (isGroupEnd ? 1 : 0) +
+        '|' + (chatSelectMode ? 1 : 0) + (chatSelected.has(m.id) ? 1 : 0) +
+        '|av' + chatAvatarVersion + '|q:' + (quoted ? chatMsgDataSig(quoted) : (m.reply_to ? 'missing' : ''));
+      items.push({ key: 'msg:' + m.id, sig, m, isGroupStart, isGroupEnd });
     }
   }
+  const renderSig = query + '|' + currentUser.username + '|' +
+    (typingVisible && !query ? 'typing:' + typingUser : '') + '|' +
+    items.map(it => it.key + '=' + it.sig).join('\u0002');
+  if (renderSig === chatLastRenderSig) { chatRenderStats.skipped++; return; }
+  // Scroll state BEFORE touching the DOM: follow only if already near the
+  // bottom, or a brand-new own message just landed at the end (sending).
+  const wasNearBottom = (el.scrollHeight - el.scrollTop - el.clientHeight) < 140;
+  const lastItem = items[items.length - 1];
+  const lastIsNewOwn = !!(lastItem && lastItem.m && lastItem.m.author === currentUser.username &&
+    !chatPrevItemKeys.has(lastItem.key));
+  updateIgChatHeader();
+  const desiredKeys = new Set(items.map(it => it.key));
+  for (const [key, node] of Array.from(chatDomNodes)) {
+    if (!desiredKeys.has(key)) { node.el.remove(); chatDomNodes.delete(key); chatRenderStats.removed++; }
+  }
+  const typingRow = document.getElementById('typing-row');
+  const nextCursor = (node) => { while (node && node.id === 'typing-row') node = node.nextSibling; return node; };
+  let cursor = nextCursor(el.firstChild);
+  for (const it of items) {
+    let node = chatDomNodes.get(it.key);
+    if (!node) {
+      const div = document.createElement('div');
+      if (it.empty) {
+        div.className = 'empty';
+        div.innerHTML = '<div class="icon">💬</div><p>Start the conversation!</p>';
+      } else if (it.dateLabel) {
+        div.className = 'chat-date-divider';
+        div.innerHTML = `<span>${it.dateLabel}</span>`;
+      } else {
+        fillChatMsgNode(div, it.m, it.isGroupStart, it.isGroupEnd, byId);
+      }
+      node = { el: div, sig: it.sig };
+      chatDomNodes.set(it.key, node);
+      chatRenderStats.created++;
+    } else if (node.sig !== it.sig) {
+      if (it.dateLabel) node.el.innerHTML = `<span>${it.dateLabel}</span>`;
+      else if (it.m) fillChatMsgNode(node.el, it.m, it.isGroupStart, it.isGroupEnd, byId);
+      node.sig = it.sig;
+      chatRenderStats.updated++;
+    }
+    if (node.el === cursor) {
+      cursor = nextCursor(cursor.nextSibling);
+    } else {
+      const wasInDom = !!node.el.parentNode;
+      el.insertBefore(node.el, cursor || typingRow || null);
+      if (wasInDom) chatRenderStats.moved++;
+    }
+  }
+  if (typingVisible && !query) {
+    const row = document.getElementById('typing-row');
+    if (!row) appendTypingBubble(el);
+    else if (el.lastChild !== row) el.appendChild(row);
+  } else {
+    const row = document.getElementById('typing-row');
+    if (row) row.remove();
+  }
+  chatLastRenderSig = renderSig;
+  chatPrevItemKeys = desiredKeys;
+  if (!query && (wasNearBottom || lastIsNewOwn)) {
+    el.scrollTop = el.scrollHeight; // instant, exactly once
+  }
+  // Otherwise the scroll position is left exactly where the user put it.
 }
 
 function toggleChatMsgMenu(e, menuId) {
@@ -2831,10 +3007,15 @@ function onTypingSignal(payload) {
 }
 function appendTypingBubble(el) {
   const old = document.getElementById('typing-row');
+  if (old && old.dataset.user === String(typingUser || '')) {
+    if (el.lastChild !== old) el.appendChild(old); // reuse, don't rebuild
+    return;
+  }
   if (old) old.remove();
   const row = document.createElement('div');
   row.className = 'typing-row';
   row.id = 'typing-row';
+  row.dataset.user = String(typingUser || '');
   row.innerHTML = `<div class="avatar" id="typing-avatar" style="width:30px;height:30px;font-size:12px;flex-shrink:0;">${typingUser ? esc(typingUser[0].toUpperCase()) : ''}</div>`
     + '<div class="typing-bubble" aria-label="Typing"><span class="typing-ind-dot"></span><span class="typing-ind-dot"></span><span class="typing-ind-dot"></span></div>';
   el.appendChild(row);
@@ -2963,6 +3144,8 @@ function updateOnlineStatusUI() {
   const el = document.getElementById('ig-chat-sub');
   if (!el) { try { renderLastActive(); } catch(e) {} return; }
   const state = onlineDisplayState(Date.now(), onlineLastSignalAt, onlineStatusSince, !!currentUser);
+  if (el.dataset.onlineState === state) { try { renderLastActive(); } catch(e) {} return; }
+  el.dataset.onlineState = state;
   el.classList.toggle('is-online', state === 'online');
   el.classList.toggle('is-offline', state === 'offline');
   if (state === 'online') {
@@ -3052,11 +3235,22 @@ function bridgeStopVibration() {
 async function sendMessage() {
   const input = document.getElementById('chat-input');
   const message = input.value.trim();
-  if (!message) return;
+  if (!message || !currentUser) return;
   input.value = '';
   lastTypingValue = ''; lastTypingSentAt = 0;
-  const row = { author: currentUser.username, message, created_at: new Date().toISOString() };
-  if (replyingTo) row.reply_to = replyingTo.id;
+  const replyToId = replyingTo ? replyingTo.id : null;
+  cancelReply();
+  // Optimistic: show the bubble instantly, save in the background. The
+  // realtime echo / insert result swaps the temp row for the real one.
+  const temp = {
+    id: 'tmp-' + Date.now() + '-' + Math.random().toString(36).slice(2, 8),
+    author: currentUser.username, message, created_at: new Date().toISOString(),
+    reply_to: replyToId, _temp: true
+  };
+  appendChatMessage(temp);
+  renderChat();
+  const row = { author: currentUser.username, message, created_at: temp.created_at };
+  if (replyToId) row.reply_to = replyToId;
   let { data, error } = await sb.from('chat_messages').insert(row).select().maybeSingle();
   if (error && row.reply_to) {
     // SQL setup not run yet: send as a normal message instead of failing.
@@ -3064,12 +3258,19 @@ async function sendMessage() {
     ({ data, error } = await sb.from('chat_messages').insert(row).select().maybeSingle());
     if (!error) toast('Reply is not available yet. Message sent', '');
   }
-  if (error) { console.error(error); toast('Message could not be sent', 'error'); input.value = message; return; }
-  cancelReply();
+  removeChatMessageLocal(temp.id);
+  if (error) {
+    console.error(error);
+    renderChat();
+    toast('Message could not be sent', 'error');
+    if (!input.value) input.value = message;
+    return;
+  }
   if (data) appendChatMessage(data);
   renderChat();
+  if (!data) scheduleChatReconcile();
   sendPushToLeaf('message');
-  await updateLastActiveDB();
+  updateLastActiveDB().catch(() => {}); // never block the send path on this
 }
 
 // ===================== REMINDERS =====================
@@ -3368,8 +3569,7 @@ function showPage(name) {
   if (name === 'chat') {
     // The page has just become visible, so scroll measurements are valid now
     // (renderChat ran against a hidden, zero-height list before this). Render
-    // first, then force-scroll to the latest message — forceChatScrollToBottom
-    // applies immediately, again on double rAF, and via setTimeout fallbacks.
+    // first, then force-scroll to the latest message (instant, no timers).
     renderChat();
     loadChat();
     forceChatScrollToBottom();
@@ -3453,7 +3653,8 @@ function updateIgChatHeader() {
   const other = otherDiaryUser();
   const nameEl = document.getElementById('ig-chat-name');
   if (!nameEl) return;
-  nameEl.textContent = other ? other.username : 'Chat';
+  const name = other ? other.username : 'Chat';
+  if (nameEl.textContent !== name) nameEl.textContent = name;
   if (other) setAvatarEl(document.getElementById('ig-chat-avatar'), other.username);
   if (typeof updateOnlineStatusUI === 'function') updateOnlineStatusUI();
 }
@@ -3469,9 +3670,9 @@ function chatDateLabel(d) {
 function chatTimeLabel(d) {
   return new Date(d).toLocaleTimeString('en-IN', { hour: 'numeric', minute: '2-digit' });
 }
-function quoteHTML(m) {
+function quoteHTML(m, byId) {
   if (!m.reply_to) return '';
-  const q = allChat.find(x => String(x.id) === String(m.reply_to));
+  const q = byId ? byId.get(String(m.reply_to)) : allChat.find(x => String(x.id) === String(m.reply_to));
   if (!q) return '<div class="msg-quote">↩ Original message</div>';
   const txt = q.image_path && !q.message ? '🖼️ Photo' : (q.message || '');
   return `<div class="msg-quote" style="cursor:pointer" onclick="event.stopPropagation();jumpToMessage('${q.id}')">↩ <b>${esc(q.author)}</b>: ${esc(txt.slice(0, 80))}</div>`;
@@ -3498,19 +3699,20 @@ function viewChatPhoto(path) {
 }
 async function setReaction(msgId, emoji) {
   const m = allChat.find(x => String(x.id) === String(msgId));
-  if (!m) return;
-  const next = (m.reaction === emoji) ? null : emoji;
-  const { error } = await sb.from('chat_messages').update({ reaction: next }).eq('id', m.id);
-  if (error) { toast('Reactions are not available yet', 'error'); return; }
-  m.reaction = next;
+  if (!m || m._temp) return;
+  const prev = m.reaction || null;
+  const next = (prev === emoji) ? null : emoji;
+  m.reaction = next; // optimistic: one node updates instantly
   renderChat();
+  const { error } = await sb.from('chat_messages').update({ reaction: next }).eq('id', m.id);
+  if (error) { m.reaction = prev; renderChat(); toast('Reactions are not available yet', 'error'); }
 }
 async function toggleReaction(msgId) { openReactionBar(msgId); }
 const REACTION_EMOJIS = ['❤️','😂','😌','🙃','🙄','😢','😏','😁','👀','🌝','🌚','🫩','🙂','🫣','🙈'];
 let reactionTargetId = null;
 function openReactionBar(msgId, anchorEl) {
   const m = allChat.find(x => String(x.id) === String(msgId));
-  if (!m) return;
+  if (!m || m._temp) return;
   reactionTargetId = msgId;
   const bar = document.getElementById('reaction-bar');
   bar.innerHTML = REACTION_EMOJIS.map(e =>
@@ -3551,7 +3753,7 @@ document.addEventListener('touchstart', (e) => {
   document.addEventListener(ev, () => clearTimeout(longPressTimer), { passive: true }));
 function startReply(msgId) {
   const m = allChat.find(x => String(x.id) === String(msgId));
-  if (!m) return;
+  if (!m || m._temp) return;
   replyingTo = m;
   const txt = m.image_path && !m.message ? '🖼️ Photo' : (m.message || '');
   document.getElementById('reply-preview-text').textContent = m.author + ': ' + txt.slice(0, 70);
@@ -3576,29 +3778,47 @@ async function compressPhoto(file) {
 async function sendPhotoMessage(input) {
   const file = input.files && input.files[0];
   input.value = '';
-  if (!file) return;
-  toast('Uploading', '');
+  if (!file || !currentUser) return;
+  const captionEl = document.getElementById('chat-input');
+  const caption = captionEl.value.trim();
+  const replyToId = replyingTo ? replyingTo.id : null;
+  let temp = null;
   try {
     const blob = await compressPhoto(file);
+    // Optimistic preview bubble while the upload runs in the background.
+    temp = {
+      id: 'tmp-' + Date.now() + '-' + Math.random().toString(36).slice(2, 8),
+      author: currentUser.username, message: caption,
+      created_at: new Date().toISOString(), reply_to: replyToId,
+      _temp: true, _localUrl: URL.createObjectURL(blob)
+    };
+    captionEl.value = '';
+    cancelReply();
+    appendChatMessage(temp);
+    renderChat();
     const path = currentUser.username + '/' + Date.now() + '.jpg';
     const { error: upErr } = await sb.storage.from('chat-photos').upload(path, blob, { contentType: 'image/jpeg' });
-    if (upErr) { toast('Photos are not available yet', 'error'); return; }
-    const caption = document.getElementById('chat-input').value.trim();
-    const row = { author: currentUser.username, message: caption, image_path: path, created_at: new Date().toISOString() };
-    if (replyingTo) row.reply_to = replyingTo.id;
+    if (upErr) throw upErr;
+    const row = { author: currentUser.username, message: caption, image_path: path, created_at: temp.created_at };
+    if (replyToId) row.reply_to = replyToId;
     const { data, error } = await sb.from('chat_messages').insert(row).select().maybeSingle();
     if (error) {
       try { await sb.storage.from('chat-photos').remove([path]); } catch(e) {}
-      toast('Photos are not available yet', 'error');
-      return;
+      throw error;
     }
-    document.getElementById('chat-input').value = '';
-    cancelReply();
+    removeChatMessageLocal(temp.id);
+    URL.revokeObjectURL(temp._localUrl);
     if (data) appendChatMessage(data);
     renderChat();
+    if (!data) scheduleChatReconcile();
     sendPushToLeaf('message');
-    await updateLastActiveDB();
-  } catch(e) { console.error(e); toast('Photo could not be sent', 'error'); }
+    updateLastActiveDB().catch(() => {});
+  } catch(e) {
+    console.error(e);
+    if (temp) { removeChatMessageLocal(temp.id); URL.revokeObjectURL(temp._localUrl); renderChat(); }
+    if (caption && !captionEl.value) captionEl.value = caption;
+    toast('Photo could not be sent', 'error');
+  }
 }
 
 
@@ -3634,6 +3854,9 @@ function clampWallpaperSettings(raw) {
 function applyWallpaperStyle() {
   const layer = document.getElementById('chat-wallpaper-layer');
   if (!layer) return;
+  const sig = wallpaperSettings.blur + '|' + wallpaperSettings.opacity;
+  if (layer.dataset.styleSig === sig) return; // no needless blur repaint
+  layer.dataset.styleSig = sig;
   layer.style.filter = wallpaperSettings.blur > 0 ? 'blur(' + wallpaperSettings.blur + 'px)' : '';
   layer.style.opacity = String(wallpaperSettings.opacity / 100);
 }
@@ -3651,6 +3874,8 @@ function applyWallpaper(url) {
   const layer = document.getElementById('chat-wallpaper-layer');
   const el = document.getElementById('chat-messages');
   if (!layer || !el) return;
+  if (layer.dataset.appliedUrl === url && layer.classList.contains('on')) { applyWallpaperStyle(); return; }
+  layer.dataset.appliedUrl = url;
   layer.style.backgroundImage = 'url("' + url + '")';
   layer.classList.add('on');
   el.classList.add('has-wallpaper');
@@ -3659,7 +3884,7 @@ function applyWallpaper(url) {
 function clearWallpaper() {
   const layer = document.getElementById('chat-wallpaper-layer');
   const el = document.getElementById('chat-messages');
-  if (layer) { layer.style.backgroundImage = ''; layer.classList.remove('on'); }
+  if (layer) { layer.dataset.appliedUrl = ''; layer.style.backgroundImage = ''; layer.classList.remove('on'); }
   if (el) el.classList.remove('has-wallpaper');
 }
 function applyOrientationWallpaper() {
@@ -3730,6 +3955,17 @@ async function refreshWallpaperSettings() {
 }
 async function refreshWallpaperFile(key) {
   try {
+    // HEAD first: the 30s poll used to re-download all three wallpaper
+    // files in full every time. Skip the GET when size/etag is unchanged.
+    let headTag = null;
+    try {
+      const head = await fetch(wallpaperPublicUrl(WALLPAPER_FILES[key]), { method: 'HEAD', cache: 'no-store' });
+      if (head.ok && wallpaperBlobs[key]) {
+        const tag = (head.headers.get('etag') || '') + ':' + (head.headers.get('content-length') || '');
+        if (tag !== ':' && wallpaperBlobs[key].headTag === tag) return;
+        if (tag !== ':') headTag = tag;
+      }
+    } catch(e) { /* HEAD unsupported: fall through to GET */ }
     const res = await fetch(wallpaperPublicUrl(WALLPAPER_FILES[key]), { cache: 'no-store' });
     if (!res.ok) {
       if (wallpaperBlobs[key]) { URL.revokeObjectURL(wallpaperBlobs[key].url); wallpaperBlobs[key] = null; }
@@ -3737,9 +3973,9 @@ async function refreshWallpaperFile(key) {
     }
     const blob = await res.blob();
     const sig = blob.size + ':' + blob.type;
-    if (wallpaperBlobs[key] && wallpaperBlobs[key].sig === sig) return;
+    if (wallpaperBlobs[key] && wallpaperBlobs[key].sig === sig) { wallpaperBlobs[key].headTag = headTag; return; }
     if (wallpaperBlobs[key]) URL.revokeObjectURL(wallpaperBlobs[key].url);
-    wallpaperBlobs[key] = { url: URL.createObjectURL(blob), sig };
+    wallpaperBlobs[key] = { url: URL.createObjectURL(blob), sig, headTag };
   } catch(e) { /* network hiccup: keep current file */ }
 }
 async function refreshWallpaper(force) {
@@ -3756,7 +3992,12 @@ function startWallpaperPolling() {
   refreshWallpaper(false);
   refreshWallpaperSettings();
   if (wallpaperPollTimer) return;
-  wallpaperPollTimer = setInterval(() => { refreshWallpaper(false); refreshWallpaperSettings(); }, 30000);
+  wallpaperPollTimer = setInterval(() => {
+    const chatPage = document.getElementById('page-chat');
+    if (document.visibilityState !== 'visible') return;
+    if (!chatPage || !chatPage.classList.contains('active')) return;
+    refreshWallpaper(false); refreshWallpaperSettings();
+  }, 30000);
 }
 function toggleWallpaperMenu(event) {
   if (event) event.stopPropagation();
