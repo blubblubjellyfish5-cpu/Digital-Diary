@@ -543,6 +543,19 @@ select.form-input:focus{border-color:var(--accent4);outline:none;}
 #call-mini.active{display:flex;}
 #call-mini svg{width:17px;height:17px;}
 #call-mini-muted{display:none;align-items:center;color:rgba(255,255,255,.75);}
+#call-overlay{overflow:hidden;}
+#call-overlay>*:not(video){position:relative;z-index:2;}
+#call-remote-video{position:absolute;inset:0;width:100%;height:100%;object-fit:cover;background:#000;display:none;z-index:0;transform:scaleX(-1);}
+#call-remote-video.show{display:block;}
+#call-self-video{position:absolute;top:max(18px,env(safe-area-inset-top));right:16px;width:104px;aspect-ratio:3/4;object-fit:cover;border-radius:16px;transform:scaleX(-1);display:none;z-index:3;background:#262626;border:1px solid rgba(255,255,255,.25);box-shadow:0 10px 30px rgba(0,0,0,.5);}
+#call-self-video.show{display:block;}
+#call-overlay.video-live .call-avatar{display:none;}
+#call-overlay.video-live .call-name{margin-top:4vh;text-shadow:0 2px 14px rgba(0,0,0,.8);}
+#call-overlay.video-live .call-status,#call-overlay.video-live .call-timer{text-shadow:0 1px 10px rgba(0,0,0,.85);}
+#call-overlay.video-live .call-actions{text-shadow:0 1px 8px rgba(0,0,0,.8);}
+.ig-call-btn.ig-video-btn{margin-left:2px;}
+@media (max-width:560px){.call-actions{gap:8px;}.call-round{width:52px;height:52px;}#call-self-video{width:88px;}}
+.call-round:disabled{opacity:.45;cursor:default;}
 #photo-viewer{display:none;position:fixed;inset:0;z-index:9997;background:rgba(0,0,0,.92);align-items:center;justify-content:center;padding:18px;}
 #photo-viewer.active{display:flex;}
 #photo-viewer img{max-width:100%;max-height:100%;border-radius:12px;}
@@ -852,7 +865,8 @@ body.chat-open .chat-container{margin:0;}
               <div class="avatar" id="ig-chat-avatar">?</div>
               <div><div class="ig-chat-name" id="ig-chat-name">Chat</div><div class="ig-chat-sub">Diary</div></div>
             </div>
-            <button class="ig-call-btn" id="ig-call-btn" onclick="startDiaryCall()" title="Voice call" aria-label="Voice call"><svg width="25" height="25" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M22 16.92v3a2 2 0 0 1-2.18 2 19.79 19.79 0 0 1-8.63-3.07 19.5 19.5 0 0 1-6-6A19.79 19.79 0 0 1 2.08 4.18 2 2 0 0 1 4.06 2h3a2 2 0 0 1 2 1.72c.13.96.36 1.9.7 2.81a2 2 0 0 1-.45 2.11L8.09 9.91a16 16 0 0 0 6 6l1.27-1.27a2 2 0 0 1 2.11-.45c.91.34 1.85.57 2.81.7A2 2 0 0 1 22 16.92z"/></svg></button>
+            <button class="ig-call-btn" id="ig-call-btn" onclick="startDiaryCall('voice')" title="Voice call" aria-label="Voice call"><svg width="25" height="25" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M22 16.92v3a2 2 0 0 1-2.18 2 19.79 19.79 0 0 1-8.63-3.07 19.5 19.5 0 0 1-6-6A19.79 19.79 0 0 1 2.08 4.18 2 2 0 0 1 4.06 2h3a2 2 0 0 1 2 1.72c.13.96.36 1.9.7 2.81a2 2 0 0 1-.45 2.11L8.09 9.91a16 16 0 0 0 6 6l1.27-1.27a2 2 0 0 1 2.11-.45c.91.34 1.85.57 2.81.7A2 2 0 0 1 22 16.92z"/></svg></button>
+            <button class="ig-call-btn ig-video-btn" id="ig-video-btn" onclick="startDiaryCall('video')" title="Video call" aria-label="Video call"><svg width="27" height="27" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><rect x="2.5" y="6" width="13" height="12" rx="3"/><path d="m15.5 10.5 6-3.5v10l-6-3.5"/></svg></button>
           </div>
           <div class="wallpaper-menu" id="wallpaper-menu">
             <button onclick="document.getElementById('wallpaper-menu').classList.remove('open');document.getElementById('chat-wallpaper-input').click()">Change chat wallpaper</button>
@@ -3255,7 +3269,7 @@ async function removeChatWallpaper() {
   } catch(e) { console.error(e); toast('Wallpaper could not be removed', 'error'); }
 }
 
-// ---------- Voice call (PeerJS / WebRTC, no PIN: identity from login) ----------
+// ---------- Voice + video call (PeerJS / WebRTC, no PIN: identity from login) ----------
 let diaryPeer = null, diaryPeerReady = false, myPeerId = null, otherPeerId = null;
 let callPresenceTimer = null, callPresencePath = null, callPresenceListenersOn = false;
 let callPeerBase = null, callPeerUserHash = null, callPresenceLastAt = 0;
@@ -3265,6 +3279,11 @@ let callEndTimer = null;
 let vibrateInt = null;
 let callAudioOff = false; // incoming audio muted by me (deafen); default on every call
 let callRemoteStream = null;
+let callType = 'voice'; // voice | video
+let callCameraOn = true; // my camera (video calls only)
+let callRemoteCameraOn = true; // other side camera, via signal + track events
+let callFacingMode = 'user'; // user (front) | environment (back); front every new call
+let callFlipBusy = false;
 async function shaHex(text) {
   const buf = await crypto.subtle.digest('SHA-256', new TextEncoder().encode(text));
   return Array.from(new Uint8Array(buf)).map(b => b.toString(16).padStart(2, '0')).join('');
@@ -3388,6 +3407,9 @@ function wireDataConn(conn) {
       document.getElementById('call-remote-muted-text').textContent =
         other ? other.username + ' is muted' : 'Muted';
       document.getElementById('call-remote-muted').style.display = msg.muted ? 'inline-flex' : 'none';
+    } else if (msg.type === 'camera') {
+      callRemoteCameraOn = !!msg.on;
+      updateCallVideoUI();
     } else if (msg.type === 'declined') {
       showCallEndStatus('Call declined');
     } else if (msg.type === 'ended') {
@@ -3404,18 +3426,41 @@ function sendCallSignal(type, extra) {
     conn.on('open', () => conn.send(payload));
   }
 }
-async function getCallMic() {
-  const live = callStream && callStream.getAudioTracks().some(t => t.readyState === 'live');
-  if (!live) {
-    callStream = await navigator.mediaDevices.getUserMedia({
-      audio: { echoCancellation: true, noiseSuppression: true, autoGainControl: true },
-      video: false
-    });
-  }
+function nextCallFacingMode(mode) { return mode === 'environment' ? 'user' : 'environment'; }
+function callSelfMirrorTransform(mode) { return mode === 'environment' ? 'none' : 'scaleX(-1)'; }
+function callVideoConstraints(facing, exact) {
+  return {
+    facingMode: exact ? { exact: facing } : facing,
+    width: { ideal: 1920, max: 1920 },
+    height: { ideal: 1080, max: 1080 },
+    frameRate: { ideal: 30, max: 30 }
+  };
+}
+async function acquireCallCameraTrack(facing, exact) {
+  const cam = await navigator.mediaDevices.getUserMedia({
+    audio: false, video: callVideoConstraints(facing, exact)
+  });
+  const track = cam.getVideoTracks()[0];
+  if (!track) throw new Error('No camera track');
+  return track;
+}
+async function getCallMedia(video) {
+  stopCallMic(); // fresh tracks every call; nothing left running from before
+  callStream = await navigator.mediaDevices.getUserMedia({
+    audio: { echoCancellation: true, noiseSuppression: true, autoGainControl: true },
+    video: video ? callVideoConstraints(callFacingMode, false) : false
+  });
+  callCameraOn = !!video;
+  updateCallVideoUI();
   return callStream;
 }
+function callPermissionMessage(video) {
+  return video
+    ? 'Camera and microphone access is needed for video calls'
+    : 'Microphone access is needed for calls';
+}
 function stopCallMic() {
-  // Fully release the microphone so the browser/OS ends the "call in progress" state.
+  // Fully release mic + camera so the browser/OS ends the "call in progress" state.
   if (callStream) {
     callStream.getTracks().forEach(t => { try { t.stop(); } catch(e) {} });
     callStream = null;
@@ -3448,11 +3493,24 @@ function stopCallRemoteAudio() {
     audio.muted = false;
     audio.volume = 1;
   }
+  const video = document.getElementById('call-remote-video');
+  if (video) {
+    try { video.pause(); } catch(e) {}
+    video.srcObject = null;
+    video.classList.remove('show');
+  }
+  const self = document.getElementById('call-self-video');
+  if (self) { self.srcObject = null; self.classList.remove('show'); }
+  const overlay = document.getElementById('call-overlay');
+  if (overlay) overlay.classList.remove('video-live');
 }
 const CALL_SVG = {
   mic: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><rect x="9" y="2" width="6" height="12" rx="3"/><path d="M5 10a7 7 0 0 0 14 0"/><path d="M12 19v3"/></svg>',
   micOff: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><rect x="9" y="2" width="6" height="12" rx="3"/><path d="M5 10a7 7 0 0 0 14 0"/><path d="M12 19v3"/><line x1="3" y1="3" x2="21" y2="21"/></svg>',
   sound: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M11 5 6 9H3v6h3l5 4z"/><path d="M15.5 8.5a5 5 0 0 1 0 7"/><path d="M18.5 5.5a9.5 9.5 0 0 1 0 13"/></svg>',
+  video: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><rect x="2.5" y="6" width="13" height="12" rx="3"/><path d="m15.5 10.5 6-3.5v10l-6-3.5"/></svg>',
+  videoOff: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><rect x="2.5" y="6" width="13" height="12" rx="3"/><path d="m15.5 10.5 6-3.5v10l-6-3.5"/><line x1="3" y1="3" x2="21" y2="21"/></svg>',
+  flip: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M11 19H4a2 2 0 0 1-2-2V7a2 2 0 0 1 2-2h5"/><path d="M13 5h7a2 2 0 0 1 2 2v10a2 2 0 0 1-2 2h-5"/><circle cx="12" cy="12" r="3"/><path d="m18 22-3-3 3-3"/><path d="m6 2 3 3-3 3"/></svg>',
   soundOff: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M11 5 6 9H3v6h3l5 4z"/><line x1="16" y1="9" x2="22" y2="15"/><line x1="22" y1="9" x2="16" y2="15"/></svg>'
 };
 function updateCallMuteUI() {
@@ -3487,6 +3545,153 @@ function toggleCallSound() {
   applyCallAudioOff();
   updateCallSoundUI();
 }
+function updateCallCameraUI() {
+  const btn = document.getElementById('call-camera-btn');
+  if (!btn) return;
+  btn.innerHTML = callCameraOn ? CALL_SVG.video : CALL_SVG.videoOff;
+  btn.classList.toggle('toggled', !callCameraOn);
+  btn.setAttribute('aria-label', callCameraOn ? 'Turn camera off' : 'Turn camera on');
+  btn.setAttribute('aria-pressed', callCameraOn ? 'false' : 'true');
+  const label = document.getElementById('call-camera-label');
+  label.textContent = callCameraOn ? 'Camera' : 'Camera off';
+  label.classList.toggle('call-label-active', !callCameraOn);
+}
+function updateCallFlipUI() {
+  const btn = document.getElementById('call-flip-btn');
+  if (!btn) return;
+  btn.innerHTML = CALL_SVG.flip;
+  btn.disabled = callFlipBusy;
+  btn.classList.toggle('toggled', callFacingMode === 'environment');
+  btn.setAttribute('aria-label', callFacingMode === 'environment' ? 'Switch to front camera' : 'Switch to back camera');
+  btn.setAttribute('aria-pressed', callFacingMode === 'environment' ? 'true' : 'false');
+}
+function updateCallVideoUI() {
+  const overlay = document.getElementById('call-overlay');
+  const remote = document.getElementById('call-remote-video');
+  const self = document.getElementById('call-self-video');
+  if (!overlay || !remote || !self) return;
+  const remoteTrack = callRemoteStream && callRemoteStream.getVideoTracks()
+    .find(t => t.readyState === 'live' && !t.muted);
+  const showRemote = callType === 'video' && !!remoteTrack && callRemoteCameraOn &&
+    (callState === 'connected' || callState === 'calling');
+  if (showRemote && remote.srcObject !== callRemoteStream) {
+    remote.srcObject = callRemoteStream;
+    const r = remote.play(); if (r && r.catch) r.catch(() => {});
+  }
+  remote.classList.toggle('show', showRemote);
+  overlay.classList.toggle('video-live', showRemote);
+  const selfTrack = callStream && callStream.getVideoTracks()
+    .find(t => t.readyState === 'live' && t.enabled);
+  const showSelf = callType === 'video' && callCameraOn && !!selfTrack &&
+    (callState === 'calling' || callState === 'connected' || callState === 'ringing');
+  if (showSelf && self.srcObject !== callStream) {
+    self.srcObject = callStream;
+    const r = self.play(); if (r && r.catch) r.catch(() => {});
+  }
+  if (!showSelf) self.srcObject = null;
+  self.classList.toggle('show', showSelf);
+  self.style.transform = callSelfMirrorTransform(callFacingMode);
+  updateCallCameraUI();
+  updateCallFlipUI();
+}
+async function toggleCallCamera() {
+  // Video calls only. Camera off stops the track fully (no camera light);
+  // camera on re-acquires and swaps the sender track, no renegotiation.
+  if (callType !== 'video' || !callStream) return;
+  if (callCameraOn) {
+    callCameraOn = false;
+    callStream.getVideoTracks().forEach(t => { try { t.stop(); } catch(e) {} callStream.removeTrack(t); });
+    const pc = mediaCall && mediaCall.peerConnection;
+    if (pc) {
+      const sender = pc.getSenders().find(sn => sn.track && sn.track.kind === 'video') ||
+        pc.getSenders().find(sn => !sn.track);
+      if (sender) { try { await sender.replaceTrack(null); } catch(e) {} }
+    }
+  } else {
+    try {
+      const track = await acquireCallCameraTrack(callFacingMode, true);
+      if (!track) return;
+      if (callState === 'idle' || callState === 'ending' || callType !== 'video') {
+        try { track.stop(); } catch(e) {}
+        return;
+      }
+      callStream.addTrack(track);
+      callCameraOn = true;
+      const pc = mediaCall && mediaCall.peerConnection;
+      if (pc) {
+        const sender = pc.getSenders().find(sn => !sn.track) ||
+          pc.getSenders().find(sn => sn.track && sn.track.kind === 'video');
+        if (sender) { try { await sender.replaceTrack(track); } catch(e) {} }
+      }
+    } catch(e) {
+      toast('Camera and microphone access is needed for video calls', 'error');
+      return;
+    }
+  }
+  sendCallSignal('camera', { on: callCameraOn });
+  updateCallVideoUI();
+}
+async function flipCallCamera() {
+  // Front <-> back camera. Only the sender track is swapped (replaceTrack),
+  // so the call, timer, mute and sound states are untouched.
+  if (callType !== 'video' || !callStream || callFlipBusy) return;
+  if (callState !== 'calling' && callState !== 'connected') return;
+  const target = nextCallFacingMode(callFacingMode);
+  if (!callCameraOn) { // remember the choice; camera-on will use it
+    callFacingMode = target;
+    updateCallVideoUI();
+    return;
+  }
+  callFlipBusy = true;
+  updateCallFlipUI();
+  const oldTracks = callStream.getVideoTracks();
+  const pc = mediaCall && mediaCall.peerConnection;
+  const sender = pc && (pc.getSenders().find(sn => sn.track && sn.track.kind === 'video') ||
+    pc.getSenders().find(sn => !sn.track));
+  const callGone = () => callState === 'idle' || callState === 'ending' || callType !== 'video' || !callStream;
+  let newTrack = null;
+  try {
+    try {
+      newTrack = await acquireCallCameraTrack(target, true);
+    } catch(e) {
+      // Some phones cannot open the other camera while this one is live:
+      // release the current camera, retry, and restore it if flip fails.
+      oldTracks.forEach(t => { try { t.stop(); } catch(err) {} callStream.removeTrack(t); });
+      try {
+        newTrack = await acquireCallCameraTrack(target, true);
+      } catch(e2) {
+        let restored = null;
+        try { restored = await acquireCallCameraTrack(callFacingMode, true); } catch(e3) {}
+        if (restored && !callGone()) {
+          callStream.addTrack(restored);
+          if (sender) { try { await sender.replaceTrack(restored); } catch(err) {} }
+        } else {
+          if (restored) { try { restored.stop(); } catch(err) {} }
+          if (!callGone()) {
+            callCameraOn = false;
+            if (sender) { try { await sender.replaceTrack(null); } catch(err) {} }
+            sendCallSignal('camera', { on: false });
+          }
+        }
+        if (!callGone()) toast('Camera could not be switched', 'error');
+        return;
+      }
+    }
+    if (callGone()) { try { newTrack.stop(); } catch(e) {} return; }
+    callStream.addTrack(newTrack);
+    if (sender) { try { await sender.replaceTrack(newTrack); } catch(e) {} }
+    if (callGone()) return;
+    oldTracks.forEach(t => {
+      if (t !== newTrack) { try { t.stop(); } catch(e) {} callStream.removeTrack(t); }
+    });
+    callFacingMode = target;
+    const self = document.getElementById('call-self-video');
+    if (self) self.srcObject = null; // force self-view onto the new track
+  } finally {
+    callFlipBusy = false;
+    updateCallVideoUI();
+  }
+}
 function showCallOverlay(status) {
   const other = otherDiaryUser();
   document.getElementById('call-name').textContent = other ? other.username : 'Call';
@@ -3494,6 +3699,7 @@ function showCallOverlay(status) {
   document.getElementById('call-status').textContent = status || '';
   document.getElementById('call-overlay').classList.add('active');
   document.getElementById('call-mini').classList.remove('active');
+  updateCallVideoUI();
 }
 function setCallButtons(mode) { // ringing | calling | connected | not-here | ending
   document.getElementById('call-accept-wrap').style.display = mode === 'ringing' ? 'block' : 'none';
@@ -3501,10 +3707,16 @@ function setCallButtons(mode) { // ringing | calling | connected | not-here | en
     (mode === 'calling' || mode === 'connected') ? 'block' : 'none';
   document.getElementById('call-sound-wrap').style.display =
     (mode === 'calling' || mode === 'connected') ? 'block' : 'none';
+  document.getElementById('call-camera-wrap').style.display =
+    (callType === 'video' && (mode === 'calling' || mode === 'connected')) ? 'block' : 'none';
+  document.getElementById('call-flip-wrap').style.display =
+    (callType === 'video' && (mode === 'calling' || mode === 'connected')) ? 'block' : 'none';
   document.getElementById('call-min-wrap').style.display = mode === 'connected' ? 'block' : 'none';
   document.getElementById('call-end-label').textContent = mode === 'ringing' ? 'Decline' : 'End';
   updateCallMuteUI();
   updateCallSoundUI();
+  updateCallCameraUI();
+  updateCallFlipUI();
 }
 function setCallStatus(text) {
   document.getElementById('call-status').textContent = text;
@@ -3537,14 +3749,19 @@ function showCallEndStatus(text) {
   if (callEndTimer) clearTimeout(callEndTimer);
   callEndTimer = setTimeout(() => { callEndTimer = null; resetCallUI('idle'); }, 1500);
 }
-async function startDiaryCall() {
+async function startDiaryCall(type) {
   if (callState !== 'idle') return;
+  callType = type === 'video' ? 'video' : 'voice';
+  callFacingMode = 'user';
+  callCameraOn = callType === 'video';
+  callRemoteCameraOn = true;
   callState = 'calling';
   showCallOverlay('Calling\u2026');
   setCallButtons('calling');
-  try { await getCallMic(); } catch(e) {
+  try { await getCallMedia(callType === 'video'); } catch(e) {
+    const msg = callPermissionMessage(callType === 'video');
     resetCallUI('idle');
-    toast('Microphone access is needed for calls', 'error');
+    toast(msg, 'error');
     return;
   }
   if (callState !== 'calling') { stopCallMic(); return; } // ended while mic prompt was open
@@ -3566,8 +3783,8 @@ async function startDiaryCall() {
   }
   otherPeerId = presence.peerId;
   setCallStatus('Waiting to receive\u2026');
-  sendCallSignal('ringing');
-  mediaCall = diaryPeer.call(otherPeerId, callStream);
+  sendCallSignal('ringing', { callType });
+  mediaCall = diaryPeer.call(otherPeerId, callStream, { metadata: { callType } });
   if (!mediaCall) { showCallEndStatus('Call could not connect'); return; }
   wireMediaCall(mediaCall);
 }
@@ -3575,8 +3792,12 @@ function onIncomingCall(call) {
   if (callState !== 'idle') { try { call.close(); } catch(e) {} return; }
   incomingMediaCall = call;
   if (call.peer) otherPeerId = call.peer;
+  callType = (call.metadata && call.metadata.callType === 'video') ? 'video' : 'voice';
+  callFacingMode = 'user';
+  callCameraOn = callType === 'video';
+  callRemoteCameraOn = true;
   callState = 'ringing';
-  showCallOverlay('Incoming voice call');
+  showCallOverlay(callType === 'video' ? 'Incoming video call' : 'Incoming voice call');
   setCallButtons('ringing');
   if (navigator.vibrate) {
     navigator.vibrate([400, 200, 400, 200, 400]);
@@ -3586,12 +3807,14 @@ function onIncomingCall(call) {
 }
 async function acceptDiaryCall() {
   if (!incomingMediaCall) return;
-  try { await getCallMic(); } catch(e) {
+  try { await getCallMedia(callType === 'video'); } catch(e) {
+    const msg = callPermissionMessage(callType === 'video');
     sendCallSignal('declined');
     resetCallUI('idle');
-    toast('Microphone access is needed for calls', 'error');
+    toast(msg, 'error');
     return;
   }
+  if (!incomingMediaCall) { stopCallMic(); return; } // caller hung up during prompt
   stopCallVibrate();
   mediaCall = incomingMediaCall;
   incomingMediaCall = null;
@@ -3606,11 +3829,18 @@ function wireMediaCall(call) {
     const audio = document.getElementById('call-remote-audio');
     audio.srcObject = stream;
     playRemoteElement(audio); // applies audio-off if toggled before stream
+    stream.getVideoTracks().forEach(t => {
+      t.onmute = updateCallVideoUI;
+      t.onunmute = updateCallVideoUI;
+      t.onended = updateCallVideoUI;
+    });
     callState = 'connected';
     document.getElementById('call-status').textContent = 'Connected';
     setCallButtons('connected');
+    updateCallVideoUI();
     startCallTimer();
     sendCallSignal('mute', { muted: callMuted });
+    if (callType === 'video') sendCallSignal('camera', { on: callCameraOn });
   });
   call.on('close', () => {
     if (callState === 'connected' || callState === 'calling') showCallEndStatus('Call ended');
@@ -3667,9 +3897,16 @@ function resetCallUI(state) {
   incomingMediaCall = null; mediaCall = null;
   callMuted = false;
   callAudioOff = false; // next call starts with sound on
-  stopCallMic();
+  callType = 'voice';
+  callFacingMode = 'user';
+  callFlipBusy = false;
+  callCameraOn = true;
+  callRemoteCameraOn = true;
+  stopCallMic(); // mic + camera tracks fully stopped
   updateCallMuteUI();
   updateCallSoundUI();
+  updateCallCameraUI();
+  updateCallFlipUI();
   document.getElementById('call-remote-muted').style.display = 'none';
   document.getElementById('call-timer').textContent = '';
   stopCallRemoteAudio(); // clear remote audio
@@ -3707,8 +3944,10 @@ function closeSidebarDrawer(){ hideSidebar(); }
 })();
 </script>
 
-<!-- ===== Voice call UI (Instagram style) ===== -->
+<!-- ===== Voice + video call UI (Instagram style) ===== -->
 <div id="call-overlay">
+  <video id="call-remote-video" autoplay playsinline muted></video>
+  <video id="call-self-video" autoplay playsinline muted></video>
   <div class="call-avatar" id="call-avatar">?</div>
   <div class="call-name" id="call-name">Call</div>
   <div class="call-mute-note" id="call-remote-muted"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><rect x="9" y="2" width="6" height="12" rx="3"/><path d="M5 10a7 7 0 0 0 14 0"/><path d="M12 19v3"/><line x1="3" y1="3" x2="21" y2="21"/></svg><span id="call-remote-muted-text">Muted</span></div>
@@ -3717,6 +3956,8 @@ function closeSidebarDrawer(){ hideSidebar(); }
   <div class="call-timer" id="call-timer"></div>
   <div class="call-actions">
     <div id="call-mute-wrap" style="display:none"><button class="call-round call-mute" id="call-mute-btn" onclick="toggleCallMute()" aria-label="Mute"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><rect x="9" y="2" width="6" height="12" rx="3"/><path d="M5 10a7 7 0 0 0 14 0"/><path d="M12 19v3"/></svg></button><div class="call-action-label" id="call-mute-label">Mute</div></div>
+    <div id="call-camera-wrap" style="display:none"><button class="call-round call-camera" id="call-camera-btn" onclick="toggleCallCamera()" aria-label="Turn camera off"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><rect x="2.5" y="6" width="13" height="12" rx="3"/><path d="m15.5 10.5 6-3.5v10l-6-3.5"/></svg></button><div class="call-action-label" id="call-camera-label">Camera</div></div>
+    <div id="call-flip-wrap" style="display:none"><button class="call-round call-flip" id="call-flip-btn" onclick="flipCallCamera()" aria-label="Switch to back camera"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M11 19H4a2 2 0 0 1-2-2V7a2 2 0 0 1 2-2h5"/><path d="M13 5h7a2 2 0 0 1 2 2v10a2 2 0 0 1-2 2h-5"/><circle cx="12" cy="12" r="3"/><path d="m18 22-3-3 3-3"/><path d="m6 2 3 3-3 3"/></svg></button><div class="call-action-label">Flip</div></div>
     <div id="call-sound-wrap" style="display:none"><button class="call-round call-sound" id="call-sound-btn" onclick="toggleCallSound()" aria-label="Turn sound off"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M11 5 6 9H3v6h3l5 4z"/><path d="M15.5 8.5a5 5 0 0 1 0 7"/><path d="M18.5 5.5a9.5 9.5 0 0 1 0 13"/></svg></button><div class="call-action-label" id="call-sound-label">Sound</div></div>
     <div id="call-min-wrap" style="display:none"><button class="call-round call-min" onclick="minimizeCall()" aria-label="Minimize"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="m6 9 6 6 6-6"/></svg></button><div class="call-action-label">Minimize</div></div>
     <div id="call-accept-wrap" style="display:none"><button class="call-round call-accept" onclick="acceptDiaryCall()" aria-label="Accept"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M22 16.92v3a2 2 0 0 1-2.18 2 19.79 19.79 0 0 1-8.63-3.07 19.5 19.5 0 0 1-6-6A19.79 19.79 0 0 1 2.08 4.18 2 2 0 0 1 4.06 2h3a2 2 0 0 1 2 1.72c.13.96.36 1.9.7 2.81a2 2 0 0 1-.45 2.11L8.09 9.91a16 16 0 0 0 6 6l1.27-1.27a2 2 0 0 1 2.11-.45c.91.34 1.85.57 2.81.7A2 2 0 0 1 22 16.92z"/></svg></button><div class="call-action-label">Accept</div></div>
