@@ -576,6 +576,9 @@ body.chat-open .main-content{overflow:hidden;}
 .ig-chat-sub{font-size:11px;color:#737373;min-height:14px;display:flex;align-items:center;gap:5px;}
 .ig-chat-sub .online-dot-sm{width:8px;height:8px;border-radius:50%;background:#22c55e;flex-shrink:0;}
 .ig-chat-sub.is-online{color:#16a34a;font-weight:600;}
+.ig-chat-sub .offline-dot-sm{width:8px;height:8px;border-radius:50%;background:#a3a3a3;flex-shrink:0;}
+.ig-chat-sub.is-offline{color:#737373;font-weight:500;}
+[data-theme="dark"] .ig-chat-sub.is-offline{color:#a3a3a3;}
 [data-theme="dark"] .ig-chat-sub.is-online{color:#4ade80;}
 .ig-call-btn{width:40px;height:40px;background:none;color:#000;font-size:21px;display:flex;align-items:center;justify-content:center;}
 [data-theme="dark"] .ig-call-btn{color:#fff;}
@@ -2032,12 +2035,19 @@ function renderLastActive() {
   if (!el) return;
   if (!allUsers.length) { el.innerHTML = '<span style="font-size:12px;color:var(--text3)">No users yet</span>'; return; }
   el.innerHTML = allUsers.map(u => {
-    const isOnline = u.last_active && (Date.now() - new Date(u.last_active).getTime()) < 5 * 60 * 1000;
+    // Other user: synced with the 8s heartbeat (Online / Last seen ...).
+    // Own pill (and never-seen fallback): existing last_active behaviour.
+    const presence = (currentUser && u.username !== currentUser.username &&
+      typeof dashboardPresence === 'function') ? dashboardPresence(u.username) : null;
+    const isOnline = presence ? presence.online
+      : (u.last_active && (Date.now() - new Date(u.last_active).getTime()) < 5 * 60 * 1000);
+    const timeText = presence ? presence.text
+      : (u.last_active ? timeAgo(u.last_active) : 'Never');
     return `<div class="la-pill ${isOnline ? 'la-online-ring' : ''}">
       <div class="avatar-sm" id="la-avatar-${u.username}">${u.username[0].toUpperCase()}</div>
       <div>
         <div class="la-pill-name">${esc(u.username)}</div>
-        <div class="la-pill-time">${u.last_active ? timeAgo(u.last_active) : 'Never'}</div>
+        <div class="la-pill-time">${esc(timeText)}</div>
       </div>
     </div>`;
   }).join('');
@@ -2518,9 +2528,54 @@ function hideTypingIndicator() {
 
 // ---------- Online status (broadcast only, nothing stored) ----------
 // 8-second heartbeat while logged in with the tab visible; the other side
-// shows "Online" until 20s pass without a signal, then shows nothing.
-let onlineLastSignalAt = 0, onlineHideTimer = null, onlineHeartbeatTimer = null;
-const ONLINE_HEARTBEAT_MS = 8000, ONLINE_EXPIRY_MS = 20000;
+// shows green dot + "Online" while fresh; grey dot + "Offline" after 20s
+// without a signal (10s grace after login so it does not flash wrong).
+let onlineLastSignalAt = 0, onlineHideTimer = null, onlineHeartbeatTimer = null, onlineStatusSince = 0;
+let lastSeenTickTimer = null;
+function lastSeenStorageKey(username) { return 'diary-last-seen-' + username; }
+function storedLastSeenAt(username) {
+  try {
+    const v = parseInt(localStorage.getItem(lastSeenStorageKey(username)), 10);
+    return (v && v > 0 && v <= Date.now()) ? v : 0;
+  } catch(e) { return 0; }
+}
+function formatLastSeen(now, ts) {
+  const diff = now - ts;
+  if (diff < 60000) return 'Last seen just now';
+  if (diff < 3600000) {
+    const m = Math.floor(diff / 60000);
+    return 'Last seen ' + m + (m === 1 ? ' minute ago' : ' minutes ago');
+  }
+  if (diff < 86400000) {
+    const h = Math.floor(diff / 3600000);
+    return 'Last seen ' + h + (h === 1 ? ' hour ago' : ' hours ago');
+  }
+  const d = new Date(ts), y = new Date(now);
+  y.setDate(y.getDate() - 1);
+  if (d.getFullYear() === y.getFullYear() && d.getMonth() === y.getMonth() && d.getDate() === y.getDate())
+    return 'Last seen yesterday';
+  if (diff < 7 * 86400000) {
+    const days = Math.floor(diff / 86400000);
+    return 'Last seen ' + days + (days === 1 ? ' day ago' : ' days ago');
+  }
+  return 'Last seen on ' + d.toLocaleDateString(undefined, { day: 'numeric', month: 'short', year: 'numeric' });
+}
+// Dashboard (home Active strip) presence for the other user, synced with
+// the heartbeat. Returns null when never seen -> caller keeps old text.
+function dashboardPresence(username) {
+  const now = Date.now();
+  const last = Math.max(onlineLastSignalAt || 0, storedLastSeenAt(username));
+  if (!last) return null;
+  if (isOnlineFresh(now, last)) return { online: true, text: 'Online' };
+  return { online: false, text: formatLastSeen(now, last) };
+}
+const ONLINE_HEARTBEAT_MS = 8000, ONLINE_EXPIRY_MS = 20000, ONLINE_GRACE_MS = 10000;
+function onlineDisplayState(now, lastSignalAt, since, loggedIn) {
+  if (!loggedIn) return 'hidden';
+  if (isOnlineFresh(now, lastSignalAt)) return 'online';
+  if (since && (now - since) >= ONLINE_GRACE_MS) return 'offline';
+  return 'hidden';
+}
 function isOnlineFresh(now, lastSignalAt) {
   return !!lastSignalAt && (now - lastSignalAt) <= ONLINE_EXPIRY_MS;
 }
@@ -2539,8 +2594,20 @@ function sendOnlineSignal() {
 function startOnlineHeartbeat() {
   stopOnlineHeartbeat();
   if (!currentUser) return;
+  if (!onlineStatusSince) {
+    onlineStatusSince = Date.now();
+    clearTimeout(onlineHideTimer);
+    onlineHideTimer = setTimeout(updateOnlineStatusUI, ONLINE_GRACE_MS + 50);
+  }
   sendOnlineSignal(); // immediate
   onlineHeartbeatTimer = setInterval(sendOnlineSignal, ONLINE_HEARTBEAT_MS);
+  if (!lastSeenTickTimer) {
+    // Keep 'Last seen X minutes ago' current while the page stays open.
+    lastSeenTickTimer = setInterval(() => {
+      try { updateOnlineStatusUI(); } catch(e) {}
+      try { renderLastActive(); } catch(e) {}
+    }, 60000);
+  }
 }
 function stopOnlineHeartbeat() {
   clearInterval(onlineHeartbeatTimer); onlineHeartbeatTimer = null;
@@ -2551,25 +2618,33 @@ function onOnlineSignal(payload) {
   const other = (typeof otherDiaryUser === 'function') ? otherDiaryUser() : null;
   if (other && user !== other.username) return;
   onlineLastSignalAt = Date.now(); // any of their devices counts as online
+  try { localStorage.setItem(lastSeenStorageKey(user), String(onlineLastSignalAt)); } catch(e) {}
   updateOnlineStatusUI();
+  try { renderLastActive(); } catch(e) {}
   clearTimeout(onlineHideTimer);
   onlineHideTimer = setTimeout(updateOnlineStatusUI, ONLINE_EXPIRY_MS + 50);
 }
 function updateOnlineStatusUI() {
   const el = document.getElementById('ig-chat-sub');
-  if (!el) return;
-  if (currentUser && isOnlineFresh(Date.now(), onlineLastSignalAt)) {
-    el.classList.add('is-online');
+  if (!el) { try { renderLastActive(); } catch(e) {} return; }
+  const state = onlineDisplayState(Date.now(), onlineLastSignalAt, onlineStatusSince, !!currentUser);
+  el.classList.toggle('is-online', state === 'online');
+  el.classList.toggle('is-offline', state === 'offline');
+  if (state === 'online') {
     el.innerHTML = '<span class="online-dot-sm"></span><span>Online</span>';
+  } else if (state === 'offline') {
+    el.innerHTML = '<span class="offline-dot-sm"></span><span>Offline</span>';
   } else {
-    el.classList.remove('is-online');
-    el.innerHTML = ''; // offline: show nothing (no "Offline", no last seen)
+    el.innerHTML = ''; // grace period / logged out: show nothing yet
   }
+  try { renderLastActive(); } catch(e) {} // dashboard stays in sync
 }
 function stopOnlineStatus() {
   stopOnlineHeartbeat();
+  clearInterval(lastSeenTickTimer); lastSeenTickTimer = null;
   clearTimeout(onlineHideTimer); onlineHideTimer = null;
   onlineLastSignalAt = 0;
+  onlineStatusSince = 0;
   updateOnlineStatusUI();
 }
 
