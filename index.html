@@ -559,8 +559,13 @@ select.form-input:focus{border-color:var(--accent4);outline:none;}
 #call-overlay.video-live .call-status,#call-overlay.video-live .call-timer{text-shadow:0 1px 10px rgba(0,0,0,.85);}
 #call-overlay.video-live .call-actions{text-shadow:0 1px 8px rgba(0,0,0,.8);}
 .ig-call-btn.ig-video-btn{margin-left:2px;}
-@media (max-width:560px){.call-actions{gap:8px;}.call-round{width:52px;height:52px;}#call-self-video{width:88px;}}
+.call-actions.ringing{gap:76px;}
+@media (max-width:560px){.call-actions{gap:8px;}.call-actions.ringing{gap:60px;}.call-round{width:52px;height:52px;}#call-self-video{width:88px;}}
 .call-round:disabled{opacity:.45;cursor:default;}
+.call-mic-volume{display:none;align-items:center;gap:10px;margin-top:18px;padding:10px 14px;border-radius:99px;background:rgba(20,20,20,.55);color:#fff;font-size:12px;font-weight:600;backdrop-filter:blur(10px);}
+.call-mic-volume.show{display:flex;}
+.call-mic-volume input{width:min(180px,42vw);accent-color:#fff;cursor:pointer;}
+.call-mic-volume output{min-width:38px;text-align:right;font-variant-numeric:tabular-nums;}
 #photo-viewer{display:none;position:fixed;inset:0;z-index:9997;background:rgba(0,0,0,.92);align-items:center;justify-content:center;padding:18px;}
 #photo-viewer.active{display:flex;}
 #photo-viewer img{max-width:100%;max-height:100%;border-radius:12px;}
@@ -1221,7 +1226,7 @@ const sb = createClient(SUPABASE_URL, SUPABASE_ANON_KEY);
 // New logins store the epoch and persist/multi-device normally after that.
 // For a future one-time clear of all logins, just bump this string.
 const SESSION_EPOCH = '2026-12-21-clear-v1';
-const BUILD_VERSION = '2026-12-21-1727';
+const BUILD_VERSION = '2026-12-21-1758';
 // Pure decision, unit-tested: only a session carrying the current epoch
 // may auto-login; missing/mismatched epoch (old login) is cleared.
 function sessionEpochValid(savedUser, epoch) {
@@ -1240,6 +1245,12 @@ let updateFilter = 'all';
 let currentReplyUpdateId = null;
 let profilePicCache = {};
 let realtimeChannels = [];
+let chatLoadSeq = 0;
+let chatPollTimer = null;
+let realtimeSetupDone = false;
+let chatDeletedIds = new Set();
+let chatRecentIds = new Map();
+const realtimeDeviceSuffix = Math.random().toString(36).slice(2, 10);
 
 // Chat select mode
 let chatSelectMode = false;
@@ -1438,8 +1449,10 @@ function logout() {
   stopOnlineStatus();
   notifSeenIds = new Set(); notifSeeded = false;
   lastTypingSentAt = 0; lastTypingValue = '';
+  stopChatPolling();
   realtimeChannels.forEach(c => sb.removeChannel(c));
   realtimeChannels = [];
+  realtimeSetupDone = false;
   typingChannel = null; typingChannelReady = false;
   noteUnsaved = {};
   noteOriginalContent = {};
@@ -1465,6 +1478,7 @@ async function initApp() {
     loadUserNotes(),
   ]);
   setupRealtime();
+  startChatPolling();
   renderHome();
   renderUpdates();
   renderChat();
@@ -1586,6 +1600,7 @@ document.addEventListener('visibilitychange', () => {
     try { updateOnlineStatusUI(); } catch(e) {}
     try { renderLastActive(); } catch(e) {}
     try { saveLeafPushToken(); } catch(e) {} // app resume: refresh token
+    try { if (currentUser) loadChat(); } catch(e) {} // catch messages missed while backgrounded
   } else {
     try { stopOnlineHeartbeat(); } catch(e) {} // background tab = not online
     if (currentUser && lastActivityAt) persistLastActivity(lastActivityAt);
@@ -1600,7 +1615,10 @@ window.addEventListener('focus', () => {
   try { renderLastActive(); } catch(e) {}
   try { checkForNewVersion(); } catch(e) {}
   try { saveLeafPushToken(); } catch(e) {}
+  try { if (currentUser) loadChat(); } catch(e) {}
 });
+window.addEventListener('pageshow', () => { try { if (currentUser) loadChat(); } catch(e) {} });
+window.addEventListener('online', () => { try { if (currentUser) loadChat(); } catch(e) {} });
 // ---------- Auto-update: both users always on the latest diary ----------
 // Periodically fetch own page (no-store) and compare BUILD_VERSION only.
 // Safe auto-reload when not in a call / typing / editing; else toast.
@@ -1727,10 +1745,52 @@ async function loadUpdates() {
   renderUpdates();
 }
 
+function mergeChatMessages(existing, incoming, recentIds, deletedIds, now) {
+  const deleted = deletedIds || new Set();
+  const recent = recentIds || new Map();
+  const at = now == null ? Date.now() : now;
+  const byId = new Map();
+  // Server rows are authoritative. Existing rows survive a fetch only when
+  // they arrived locally/realtime in the last 30s and may not be in that
+  // fetch snapshot yet; this prevents both vanishing and resurrecting deletes.
+  (incoming || []).forEach(m => {
+    if (m && m.id != null && !deleted.has(String(m.id))) byId.set(String(m.id), m);
+  });
+  (existing || []).forEach(m => {
+    if (!m || m.id == null || deleted.has(String(m.id)) || byId.has(String(m.id))) return;
+    const seenAt = recent.get(String(m.id));
+    if (seenAt && at - seenAt < 30000) byId.set(String(m.id), m);
+  });
+  return Array.from(byId.values()).sort((a, b) =>
+    String(a.created_at || '').localeCompare(String(b.created_at || '')) ||
+    String(a.id).localeCompare(String(b.id)));
+}
+function appendChatMessage(message) {
+  if (!message || message.id == null) return false;
+  chatDeletedIds.delete(String(message.id));
+  chatRecentIds.set(String(message.id), Date.now());
+  const before = allChat.length;
+  allChat = mergeChatMessages(allChat, [message], chatRecentIds, chatDeletedIds);
+  return allChat.length !== before;
+}
+function startChatPolling() {
+  stopChatPolling();
+  // Realtime can be suspended when Android backgrounds a WebView/tab. A light
+  // poll is the safety net so every logged-in device converges on same chat.
+  chatPollTimer = setInterval(() => { if (currentUser) loadChat(); }, 5000);
+}
+function stopChatPolling() {
+  if (chatPollTimer) clearInterval(chatPollTimer);
+  chatPollTimer = null;
+}
 async function loadChat() {
+  const seq = ++chatLoadSeq;
   const { data, error } = await sb.from('chat_messages').select('*').order('created_at', { ascending: true });
+  if (seq !== chatLoadSeq) return; // an older request must not erase newer rows
   if (error) { console.error('loadChat:', error.message, error.code); return; }
-  allChat = data || [];
+  // Merge, never blindly replace: a realtime row can arrive while this fetch
+  // is in flight, and replacing allChat would make it vanish on this device.
+  allChat = mergeChatMessages(allChat, data || [], chatRecentIds, chatDeletedIds);
   processChatForNotifications(allChat);
   // renderChat owns the scrolling: it lands on the latest message when the
   // user is at/near the bottom (or the newest message is their own) and
@@ -1884,7 +1944,9 @@ function setRealtimeStatus(status) {
 }
 
 function setupRealtime() {
-  const updCh = sb.channel('updates-rt').on('postgres_changes', { event: '*', schema: 'public', table: 'updates' }, async () => {
+  if (realtimeSetupDone) return;
+  realtimeSetupDone = true;
+  const updCh = sb.channel('updates-rt-' + realtimeDeviceSuffix).on('postgres_changes', { event: '*', schema: 'public', table: 'updates' }, async () => {
     await loadUpdates();
     renderUpdates();
   }).subscribe((status) => {
@@ -1892,20 +1954,27 @@ function setupRealtime() {
   });
   realtimeChannels.push(updCh);
 
-  const chatCh = sb.channel('chat-rt')
+  const chatCh = sb.channel('chat-rt-' + realtimeDeviceSuffix)
     .on('postgres_changes', { event: 'INSERT', schema: 'public', table: 'chat_messages' }, async (payload) => {
       hideTypingIndicator();
       try { maybeNotifyNewMessage(payload && payload.new); } catch(e) {}
+      // Render the payload immediately on this device; the fetch below then
+      // reconciles reactions/replies without being able to erase the row.
+      if (appendChatMessage(payload && payload.new)) renderChat();
       await loadChat();
     })
-    .on('postgres_changes', { event: 'UPDATE', schema: 'public', table: 'chat_messages' }, async () => {
+    .on('postgres_changes', { event: 'UPDATE', schema: 'public', table: 'chat_messages' }, async (payload) => {
+      if (payload && payload.new) { appendChatMessage(payload.new); renderChat(); }
       await loadChat();
     })
     .on('postgres_changes', { event: 'DELETE', schema: 'public', table: 'chat_messages' }, async (payload) => {
-      allChat = allChat.filter(m => m.id !== payload.old.id);
+      chatDeletedIds.add(String(payload.old.id));
+      allChat = allChat.filter(m => String(m.id) !== String(payload.old.id));
       renderChat();
     })
-    .subscribe();
+    .subscribe((status) => {
+      if (status === 'SUBSCRIBED') loadChat(); // fill any gap from reconnect
+    });
   realtimeChannels.push(chatCh);
 
   // Typing indicator: Realtime BROADCAST only — signals fly phone-to-phone,
@@ -1931,12 +2000,12 @@ function setupRealtime() {
     }
   } catch (e) { typingChannel = null; typingChannelReady = false; }
 
-  const remCh = sb.channel('reminders-rt').on('postgres_changes', { event: '*', schema: 'public', table: 'reminders' }, async () => {
+  const remCh = sb.channel('reminders-rt-' + realtimeDeviceSuffix).on('postgres_changes', { event: '*', schema: 'public', table: 'reminders' }, async () => {
     await loadReminders();
   }).subscribe();
   realtimeChannels.push(remCh);
 
-  const noteCh = sb.channel('note-rt').on('postgres_changes', { event: '*', schema: 'public', table: 'shared_note' }, async (payload) => {
+  const noteCh = sb.channel('note-rt-' + realtimeDeviceSuffix).on('postgres_changes', { event: '*', schema: 'public', table: 'shared_note' }, async (payload) => {
     const owner = payload.new && (payload.new.owner || payload.new.edited_by);
     if (!owner) return;
 
@@ -1963,7 +2032,7 @@ function setupRealtime() {
   }).subscribe();
   realtimeChannels.push(noteCh);
 
-  const repCh = sb.channel('replies-rt')
+  const repCh = sb.channel('replies-rt-' + realtimeDeviceSuffix)
     .on('postgres_changes', { event: 'INSERT', schema: 'public', table: 'update_replies' }, async (payload) => {
       const uid = payload.new.update_id;
       if (allReplies[uid]) { allReplies[uid].push(payload.new); }
@@ -1979,7 +2048,7 @@ function setupRealtime() {
   realtimeChannels.push(repCh);
 
 
-  const userCh = sb.channel('users-rt').on('postgres_changes', { event: 'UPDATE', schema: 'public', table: 'users' }, async () => {
+  const userCh = sb.channel('users-rt-' + realtimeDeviceSuffix).on('postgres_changes', { event: 'UPDATE', schema: 'public', table: 'users' }, async () => {
     await loadAllUsers();
     renderLastActive();
   }).subscribe();
@@ -1988,7 +2057,7 @@ function setupRealtime() {
   // Mails: a new email saved by the Apps Script bridge appears live.
   // Guarded with try/catch so a realtime problem can never break the app.
   try {
-    const mailCh = sb.channel('mails-rt')
+    const mailCh = sb.channel('mails-rt-' + realtimeDeviceSuffix)
       .on('postgres_changes', { event: 'INSERT', schema: 'public', table: 'mails' }, (payload) => {
         if (payload.new && !allMails.some(m => m.id === payload.new.id)) {
           allMails.unshift(payload.new);
@@ -2671,7 +2740,8 @@ function confirmDeleteSingleMessage(msgId) {
       if (target && target.image_path) { try { await sb.storage.from('chat-photos').remove([target.image_path]); } catch(e) {} }
       const { error } = await sb.from('chat_messages').delete().eq('id', msgId);
       if (error) { console.error(error); toast('Could not delete', 'error'); return; }
-      allChat = allChat.filter(m => m.id !== msgId);
+      chatDeletedIds.add(String(msgId));
+      allChat = allChat.filter(m => String(m.id) !== String(msgId));
       renderChat();
       toast('Message deleted', 'success');
     } catch(e) { console.error(e); toast('Message could not be deleted', 'error'); }
@@ -2717,7 +2787,8 @@ function deleteSelectedMessages() {
       if (paths.length) { try { await sb.storage.from('chat-photos').remove(paths); } catch(e) {} }
       const { error } = await sb.from('chat_messages').delete().in('id', ids);
       if (error) { console.error(error); toast('Messages could not be deleted', 'error'); return; }
-      allChat = allChat.filter(m => !ids.includes(m.id));
+      ids.forEach(id => chatDeletedIds.add(String(id)));
+      allChat = allChat.filter(m => !ids.map(String).includes(String(m.id)));
       chatSelected.clear();
       chatSelectMode = false;
       const bar = document.getElementById('chat-select-bar');
@@ -2918,7 +2989,6 @@ function stopOnlineStatus() {
 // there is no bridge and every function below is a silent no-op.
 let pushTokenSaved = null;
 let pushCallActive = false; // Sleep outgoing-call push sent; needs call_end
-let callSpeakerOn = false; // app only; earpiece is the default every call
 function androidBridge() {
   try { return window.AndroidBridge || null; } catch(e) { return null; }
 }
@@ -2965,12 +3035,13 @@ function sendPushToLeaf(type) {
     if (p && p.catch) p.catch(() => {});
   } catch(e) {}
 }
-function bridgeCallActive(active) {
+function bridgeCallScreen(active) {
+  // Keep-screen-on only. Audio routing is intentionally left to Android /
+  // the browser: Bluetooth earbuds when connected, otherwise normal speaker.
   try {
     const b = androidBridge();
     if (b && typeof b.setCallActive === 'function') b.setCallActive(!!active);
   } catch(e) {}
-  if (active) { callSpeakerOn = false; updateCallSpeakerUI(); } // earpiece default
 }
 function bridgeStopVibration() {
   try {
@@ -2978,27 +3049,6 @@ function bridgeStopVibration() {
     if (b && typeof b.stopVibration === 'function') b.stopVibration();
   } catch(e) {}
 }
-function updateCallSpeakerUI() {
-  const btn = document.getElementById('call-speaker-btn');
-  if (!btn) return;
-  btn.innerHTML = callSpeakerOn ? CALL_SVG.sound : CALL_SVG.earpiece;
-  btn.classList.toggle('toggled', callSpeakerOn);
-  btn.setAttribute('aria-label', callSpeakerOn ? 'Switch to earpiece' : 'Switch to speaker');
-  btn.setAttribute('aria-pressed', callSpeakerOn ? 'true' : 'false');
-  const label = document.getElementById('call-speaker-label');
-  if (label) {
-    label.textContent = callSpeakerOn ? 'Speaker' : 'Earpiece';
-    label.classList.toggle('call-label-active', callSpeakerOn);
-  }
-}
-function toggleCallSpeaker() {
-  const bridge = androidBridge();
-  if (!bridge) return; // web: button is hidden, Sound button unchanged
-  callSpeakerOn = !callSpeakerOn;
-  try { if (typeof bridge.setSpeaker === 'function') bridge.setSpeaker(callSpeakerOn); } catch(e) {}
-  updateCallSpeakerUI();
-}
-
 async function sendMessage() {
   const input = document.getElementById('chat-input');
   const message = input.value.trim();
@@ -3016,7 +3066,7 @@ async function sendMessage() {
   }
   if (error) { console.error(error); toast('Message could not be sent', 'error'); input.value = message; return; }
   cancelReply();
-  if (data && !allChat.some(m => m.id === data.id)) { allChat.push(data); }
+  if (data) appendChatMessage(data);
   renderChat();
   sendPushToLeaf('message');
   await updateLastActiveDB();
@@ -3321,6 +3371,7 @@ function showPage(name) {
     // first, then force-scroll to the latest message — forceChatScrollToBottom
     // applies immediately, again on double rAF, and via setTimeout fallbacks.
     renderChat();
+    loadChat();
     forceChatScrollToBottom();
     startWallpaperPolling();
     try { sendOnlineSignal(); updateOnlineStatusUI(); } catch(e) {}
@@ -3543,7 +3594,7 @@ async function sendPhotoMessage(input) {
     }
     document.getElementById('chat-input').value = '';
     cancelReply();
-    if (data && !allChat.some(m => m.id === data.id)) allChat.push(data);
+    if (data) appendChatMessage(data);
     renderChat();
     sendPushToLeaf('message');
     await updateLastActiveDB();
@@ -3889,6 +3940,10 @@ let callFacingMode = 'user'; // user (front) | environment (back); front every n
 let callRemoteFacingMode = 'user'; // other side's camera, via facing signal/metadata
 let callFlipBusy = false;
 let callFacingTimer = null; // periodic facing resend during video calls
+let callRawStream = null; // device mic + camera before mic-strength gain
+let callAudioContext = null;
+let callMicGainNode = null;
+let callMicVolume = 70; // percent; loaded from this device below
 async function shaHex(text) {
   const buf = await crypto.subtle.digest('SHA-256', new TextEncoder().encode(text));
   return Array.from(new Uint8Array(buf)).map(b => b.toString(16).padStart(2, '0')).join('');
@@ -4075,13 +4130,112 @@ async function acquireCallCameraTrack(facing, exact) {
   if (!track) throw new Error('No camera track');
   return track;
 }
-async function getCallMedia(video) {
-  stopCallMic(); // fresh tracks every call; nothing left running from before
-  callStream = await navigator.mediaDevices.getUserMedia({
-    audio: { echoCancellation: true, noiseSuppression: true, autoGainControl: true },
+function clampMicVolume(value) {
+  const n = Number(value);
+  return isFinite(n) ? Math.max(0, Math.min(100, Math.round(n))) : 70;
+}
+function micGainForVolume(value) { return clampMicVolume(value) / 100; }
+function loadCallMicVolume() {
+  try { callMicVolume = clampMicVolume(localStorage.getItem('diary-mic-strength') ?? 70); }
+  catch(e) { callMicVolume = 70; }
+  return callMicVolume;
+}
+function updateCallMicVolumeUI() {
+  loadCallMicVolume();
+  const slider = document.getElementById('call-mic-volume-slider');
+  const output = document.getElementById('call-mic-volume-value');
+  if (slider) slider.value = String(callMicVolume);
+  if (output) output.textContent = callMicVolume + '%';
+}
+function setCallMicVolume(value) {
+  callMicVolume = clampMicVolume(value);
+  try { localStorage.setItem('diary-mic-strength', String(callMicVolume)); } catch(e) {}
+  const output = document.getElementById('call-mic-volume-value');
+  if (output) output.textContent = callMicVolume + '%';
+  if (callMicGainNode && callAudioContext) {
+    const gain = micGainForVolume(callMicVolume);
+    try {
+      callMicGainNode.gain.setTargetAtTime(gain, callAudioContext.currentTime, 0.03);
+    } catch(e) { callMicGainNode.gain.value = gain; }
+  }
+}
+function chooseBuiltInMicDevice(devices) {
+  const mics = (devices || []).filter(d => d && d.kind === 'audioinput' && d.deviceId);
+  if (!mics.length) return null;
+  const score = (d) => {
+    const label = String(d.label || '').toLowerCase();
+    let n = 0;
+    if (/built[ -]?in|internal|phone|tablet|handset|microphone array/.test(label)) n += 100;
+    if (/^default\b|default -/.test(label)) n += 35;
+    if (/communications/.test(label)) n -= 20;
+    if (/bluetooth|headset|headphone|earbud|airpod|buds|wireless|usb|wired|external/.test(label)) n -= 100;
+    return n;
+  };
+  const ranked = mics.map(d => ({ d, score: score(d) })).sort((a, b) => b.score - a.score);
+  return ranked[0].score > 0 ? ranked[0].d : null;
+}
+function callAudioConstraints(deviceId) {
+  const audio = {
+    echoCancellation: true,
+    noiseSuppression: true,
+    // Off so the Mic strength slider is predictable instead of fighting AGC.
+    autoGainControl: false
+  };
+  if (deviceId) audio.deviceId = { exact: deviceId };
+  return audio;
+}
+async function acquireCallMedia(video) {
+  const constraints = (deviceId) => ({
+    audio: callAudioConstraints(deviceId),
     video: video ? callVideoConstraints(callFacingMode, false) : false
   });
+  let stream = await navigator.mediaDevices.getUserMedia(constraints(null));
+  try {
+    // Labels are available after permission. If the browser picked a
+    // Bluetooth/headset mic and a built-in mic is identifiable, switch to
+    // the phone/tablet mic while leaving audio output routing untouched.
+    const devices = await navigator.mediaDevices.enumerateDevices();
+    const builtIn = chooseBuiltInMicDevice(devices);
+    const currentId = stream.getAudioTracks()[0]?.getSettings?.().deviceId;
+    if (builtIn && builtIn.deviceId !== currentId) {
+      const replacement = await navigator.mediaDevices.getUserMedia(constraints(builtIn.deviceId));
+      stream.getTracks().forEach(t => { try { t.stop(); } catch(e) {} });
+      stream = replacement;
+    }
+  } catch(e) { /* keep the working default stream */ }
+  return stream;
+}
+function applyCallMicGain(rawStream) {
+  loadCallMicVolume();
+  try {
+    const AudioCtx = window.AudioContext || window.webkitAudioContext;
+    if (!AudioCtx || !rawStream.getAudioTracks().length) return rawStream;
+    callAudioContext = new AudioCtx();
+    const source = callAudioContext.createMediaStreamSource(rawStream);
+    callMicGainNode = callAudioContext.createGain();
+    callMicGainNode.gain.value = micGainForVolume(callMicVolume);
+    const destination = callAudioContext.createMediaStreamDestination();
+    source.connect(callMicGainNode);
+    callMicGainNode.connect(destination);
+    if (callAudioContext.resume) callAudioContext.resume().catch(() => {});
+    const processed = new MediaStream([
+      ...destination.stream.getAudioTracks(),
+      ...rawStream.getVideoTracks()
+    ]);
+    processed.getAudioTracks().forEach(t => { t.enabled = !callMuted; });
+    return processed;
+  } catch(e) {
+    callAudioContext = null;
+    callMicGainNode = null;
+    return rawStream; // unsupported WebAudio must never block a call
+  }
+}
+async function getCallMedia(video) {
+  stopCallMic(); // fresh tracks every call; nothing left running from before
+  callRawStream = await acquireCallMedia(video);
+  callStream = applyCallMicGain(callRawStream);
   callCameraOn = !!video;
+  updateCallMicVolumeUI();
   updateCallVideoUI();
   return callStream;
 }
@@ -4091,10 +4245,17 @@ function callPermissionMessage(video) {
     : 'Microphone access is needed for calls';
 }
 function stopCallMic() {
-  // Fully release mic + camera so the browser/OS ends the "call in progress" state.
-  if (callStream) {
-    callStream.getTracks().forEach(t => { try { t.stop(); } catch(e) {} });
-    callStream = null;
+  // Fully release raw + processed mic/camera and close WebAudio so the
+  // browser/OS ends the "call in progress" state.
+  [callStream, callRawStream].forEach(stream => {
+    if (stream) stream.getTracks().forEach(t => { try { t.stop(); } catch(e) {} });
+  });
+  callStream = null;
+  callRawStream = null;
+  callMicGainNode = null;
+  if (callAudioContext) {
+    try { callAudioContext.close(); } catch(e) {}
+    callAudioContext = null;
   }
 }
 // Incoming-audio mute (deafen): plain element playback, muted + volume 0
@@ -4142,7 +4303,6 @@ const CALL_SVG = {
   video: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><rect x="2.5" y="6" width="13" height="12" rx="3"/><path d="m15.5 10.5 6-3.5v10l-6-3.5"/></svg>',
   videoOff: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><rect x="2.5" y="6" width="13" height="12" rx="3"/><path d="m15.5 10.5 6-3.5v10l-6-3.5"/><line x1="3" y1="3" x2="21" y2="21"/></svg>',
   flip: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M11 19H4a2 2 0 0 1-2-2V7a2 2 0 0 1 2-2h5"/><path d="M13 5h7a2 2 0 0 1 2 2v10a2 2 0 0 1-2 2h-5"/><circle cx="12" cy="12" r="3"/><path d="m18 22-3-3 3-3"/><path d="m6 2 3 3-3 3"/></svg>',
-  earpiece: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M22 16.92v3a2 2 0 0 1-2.18 2 19.79 19.79 0 0 1-8.63-3.07 19.5 19.5 0 0 1-6-6A19.79 19.79 0 0 1 2.08 4.18 2 2 0 0 1 4.06 2h3a2 2 0 0 1 2 1.72c.13.96.36 1.9.7 2.81a2 2 0 0 1-.45 2.11L8.09 9.91a16 16 0 0 0 6 6l1.27-1.27a2 2 0 0 1 2.11-.45c.91.34 1.85.57 2.81.7A2 2 0 0 1 22 16.92z"/></svg>',
   soundOff: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M11 5 6 9H3v6h3l5 4z"/><line x1="16" y1="9" x2="22" y2="15"/><line x1="22" y1="9" x2="16" y2="15"/></svg>'
 };
 function updateCallMuteUI() {
@@ -4337,13 +4497,15 @@ function showCallOverlay(status) {
   updateCallVideoUI();
 }
 function setCallButtons(mode) { // ringing | calling | connected | not-here | ending
+  document.querySelector('.call-actions')?.classList.toggle('ringing', mode === 'ringing');
   document.getElementById('call-accept-wrap').style.display = mode === 'ringing' ? 'block' : 'none';
   document.getElementById('call-mute-wrap').style.display =
     (mode === 'calling' || mode === 'connected') ? 'block' : 'none';
   document.getElementById('call-sound-wrap').style.display =
     (mode === 'calling' || mode === 'connected') ? 'block' : 'none';
-  document.getElementById('call-speaker-wrap').style.display =
-    (androidBridge() && (mode === 'calling' || mode === 'connected')) ? 'block' : 'none';
+  document.getElementById('call-mic-volume').classList.toggle('show',
+    mode === 'calling' || mode === 'connected');
+  updateCallMicVolumeUI();
   document.getElementById('call-camera-wrap').style.display =
     (callType === 'video' && (mode === 'calling' || mode === 'connected')) ? 'block' : 'none';
   document.getElementById('call-flip-wrap').style.display =
@@ -4352,7 +4514,6 @@ function setCallButtons(mode) { // ringing | calling | connected | not-here | en
   document.getElementById('call-end-label').textContent = mode === 'ringing' ? 'Decline' : 'End';
   updateCallMuteUI();
   updateCallSoundUI();
-  updateCallSpeakerUI();
   updateCallCameraUI();
   updateCallFlipUI();
 }
@@ -4408,7 +4569,7 @@ async function startDiaryCall(type) {
     return;
   }
   if (callState !== 'calling') { stopCallMic(); return; } // ended while mic prompt was open
-  bridgeCallActive(true); // app: earpiece default
+  bridgeCallScreen(true); // keep screen on; system routes audio
   sendPushToLeaf('call'); // Sleep -> Leaf app vibrates even if diary closed
   if (!diaryPeerReady) {
     setupDiaryCall();
@@ -4464,7 +4625,7 @@ async function acceptDiaryCall() {
   if (!incomingMediaCall) { stopCallMic(); return; } // caller hung up during prompt
   stopCallVibrate();
   bridgeStopVibration();
-  bridgeCallActive(true); // app: earpiece default
+  bridgeCallScreen(true); // keep screen on; system routes audio
   mediaCall = incomingMediaCall;
   incomingMediaCall = null;
   mediaCall.answer(callStream);
@@ -4505,6 +4666,7 @@ function toggleCallMute() {
   if (!callStream) return;
   callMuted = !callMuted;
   callStream.getAudioTracks().forEach(t => { t.enabled = !callMuted; });
+  if (callRawStream) callRawStream.getAudioTracks().forEach(t => { t.enabled = !callMuted; });
   updateCallMuteUI();
   sendCallSignal('mute', { muted: callMuted });
 }
@@ -4545,8 +4707,7 @@ function stopCallVibrate() {
 }
 function resetCallUI(state) {
   sendPushToLeaf('call_end');
-  bridgeCallActive(false);
-  callSpeakerOn = false;
+  bridgeCallScreen(false);
   stopCallFacingResend();
   stopCallVibrate();
   stopCallTimer();
@@ -4566,7 +4727,6 @@ function resetCallUI(state) {
   stopCallMic(); // mic + camera tracks fully stopped
   updateCallMuteUI();
   updateCallSoundUI();
-  updateCallSpeakerUI();
   updateCallCameraUI();
   updateCallFlipUI();
   document.getElementById('call-remote-muted').style.display = 'none';
@@ -4616,12 +4776,16 @@ function closeSidebarDrawer(){ hideSidebar(); }
   <div class="call-mute-note" id="call-audio-off"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M11 5 6 9H3v6h3l5 4z"/><line x1="16" y1="9" x2="22" y2="15"/><line x1="22" y1="9" x2="16" y2="15"/></svg><span>Audio off</span></div>
   <div class="call-status" id="call-status"></div>
   <div class="call-timer" id="call-timer"></div>
+  <div class="call-mic-volume" id="call-mic-volume">
+    <label for="call-mic-volume-slider">Mic strength</label>
+    <input id="call-mic-volume-slider" type="range" min="0" max="100" step="1" value="70" oninput="setCallMicVolume(this.value)" aria-label="Mic strength"/>
+    <output id="call-mic-volume-value">70%</output>
+  </div>
   <div class="call-actions">
     <div id="call-mute-wrap" style="display:none"><button class="call-round call-mute" id="call-mute-btn" onclick="toggleCallMute()" aria-label="Mute"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><rect x="9" y="2" width="6" height="12" rx="3"/><path d="M5 10a7 7 0 0 0 14 0"/><path d="M12 19v3"/></svg></button><div class="call-action-label" id="call-mute-label">Mute</div></div>
     <div id="call-camera-wrap" style="display:none"><button class="call-round call-camera" id="call-camera-btn" onclick="toggleCallCamera()" aria-label="Turn camera off"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><rect x="2.5" y="6" width="13" height="12" rx="3"/><path d="m15.5 10.5 6-3.5v10l-6-3.5"/></svg></button><div class="call-action-label" id="call-camera-label">Camera</div></div>
     <div id="call-flip-wrap" style="display:none"><button class="call-round call-flip" id="call-flip-btn" onclick="flipCallCamera()" aria-label="Switch to back camera"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M11 19H4a2 2 0 0 1-2-2V7a2 2 0 0 1 2-2h5"/><path d="M13 5h7a2 2 0 0 1 2 2v10a2 2 0 0 1-2 2h-5"/><circle cx="12" cy="12" r="3"/><path d="m18 22-3-3 3-3"/><path d="m6 2 3 3-3 3"/></svg></button><div class="call-action-label">Flip</div></div>
     <div id="call-sound-wrap" style="display:none"><button class="call-round call-sound" id="call-sound-btn" onclick="toggleCallSound()" aria-label="Turn sound off"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M11 5 6 9H3v6h3l5 4z"/><path d="M15.5 8.5a5 5 0 0 1 0 7"/><path d="M18.5 5.5a9.5 9.5 0 0 1 0 13"/></svg></button><div class="call-action-label" id="call-sound-label">Sound</div></div>
-    <div id="call-speaker-wrap" style="display:none"><button class="call-round call-speaker" id="call-speaker-btn" onclick="toggleCallSpeaker()" aria-label="Switch to speaker"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M22 16.92v3a2 2 0 0 1-2.18 2 19.79 19.79 0 0 1-8.63-3.07 19.5 19.5 0 0 1-6-6A19.79 19.79 0 0 1 2.08 4.18 2 2 0 0 1 4.06 2h3a2 2 0 0 1 2 1.72c.13.96.36 1.9.7 2.81a2 2 0 0 1-.45 2.11L8.09 9.91a16 16 0 0 0 6 6l1.27-1.27a2 2 0 0 1 2.11-.45c.91.34 1.85.57 2.81.7A2 2 0 0 1 22 16.92z"/></svg></button><div class="call-action-label" id="call-speaker-label">Earpiece</div></div>
     <div id="call-min-wrap" style="display:none"><button class="call-round call-min" onclick="minimizeCall()" aria-label="Minimize"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="m6 9 6 6 6-6"/></svg></button><div class="call-action-label">Minimize</div></div>
     <div id="call-accept-wrap" style="display:none"><button class="call-round call-accept" onclick="acceptDiaryCall()" aria-label="Accept"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M22 16.92v3a2 2 0 0 1-2.18 2 19.79 19.79 0 0 1-8.63-3.07 19.5 19.5 0 0 1-6-6A19.79 19.79 0 0 1 2.08 4.18 2 2 0 0 1 4.06 2h3a2 2 0 0 1 2 1.72c.13.96.36 1.9.7 2.81a2 2 0 0 1-.45 2.11L8.09 9.91a16 16 0 0 0 6 6l1.27-1.27a2 2 0 0 1 2.11-.45c.91.34 1.85.57 2.81.7A2 2 0 0 1 22 16.92z"/></svg></button><div class="call-action-label">Accept</div></div>
     <div><button class="call-round call-end" onclick="endDiaryCall(true)" aria-label="End call"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M22 16.92v3a2 2 0 0 1-2.18 2 19.79 19.79 0 0 1-8.63-3.07 19.5 19.5 0 0 1-6-6A19.79 19.79 0 0 1 2.08 4.18 2 2 0 0 1 4.06 2h3a2 2 0 0 1 2 1.72c.13.96.36 1.9.7 2.81a2 2 0 0 1-.45 2.11L8.09 9.91a16 16 0 0 0 6 6l1.27-1.27a2 2 0 0 1 2.11-.45c.91.34 1.85.57 2.81.7A2 2 0 0 1 22 16.92z"/></svg></button><div class="call-action-label" id="call-end-label">End</div></div>
