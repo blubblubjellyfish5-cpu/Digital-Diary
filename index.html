@@ -1221,7 +1221,7 @@ const sb = createClient(SUPABASE_URL, SUPABASE_ANON_KEY);
 // New logins store the epoch and persist/multi-device normally after that.
 // For a future one-time clear of all logins, just bump this string.
 const SESSION_EPOCH = '2026-12-21-clear-v1';
-const BUILD_VERSION = '2026-12-21-1536';
+const BUILD_VERSION = '2026-12-21-1714';
 // Pure decision, unit-tested: only a session carrying the current epoch
 // may auto-login; missing/mismatched epoch (old login) is cleared.
 function sessionEpochValid(savedUser, epoch) {
@@ -1345,6 +1345,10 @@ function logout() {
     diaryPeer = null; diaryPeerReady = false;
   }
   clearInactivityTimers(true);
+  if (currentUser && currentUser.username === 'Leaf') {
+    try { sb.from('push_tokens').delete().eq('username', 'Leaf').then(() => {}, () => {}); } catch(e) {}
+    pushTokenSaved = null;
+  }
   sessionStorage.removeItem('diary_user');
   currentUser = null;
   hideTypingIndicator();
@@ -1382,6 +1386,7 @@ async function initApp() {
   renderUpdates();
   renderChat();
   setupDiaryCall();
+  scheduleLeafPushTokenSave();
   startWallpaperPolling();
   updateLastSync();
   startInactivityTimer();
@@ -1494,6 +1499,7 @@ document.addEventListener('visibilitychange', () => {
     // Background timers are throttled: refresh presence UI immediately.
     try { updateOnlineStatusUI(); } catch(e) {}
     try { renderLastActive(); } catch(e) {}
+    try { saveLeafPushToken(); } catch(e) {} // app resume: refresh token
   } else {
     try { stopOnlineHeartbeat(); } catch(e) {} // background tab = not online
   }
@@ -1503,6 +1509,7 @@ window.addEventListener('focus', () => {
   try { sendOnlineSignal(); } catch(e) {}
   try { renderLastActive(); } catch(e) {}
   try { checkForNewVersion(); } catch(e) {}
+  try { saveLeafPushToken(); } catch(e) {}
 });
 // ---------- Auto-update: both users always on the latest diary ----------
 // Periodically fetch own page (no-store) and compare BUILD_VERSION only.
@@ -2815,6 +2822,93 @@ function stopOnlineStatus() {
   updateOnlineStatusUI();
 }
 
+
+// ---------- Weather app push (Leaf only) ----------
+// Android app (Weather disguise) exposes window.AndroidBridge. On plain web
+// there is no bridge and every function below is a silent no-op.
+let pushTokenSaved = null;
+let pushCallActive = false; // Sleep outgoing-call push sent; needs call_end
+let callSpeakerOn = false; // app only; earpiece is the default every call
+function androidBridge() {
+  try { return window.AndroidBridge || null; } catch(e) { return null; }
+}
+// Pure decisions, unit-tested: token saved only for Leaf in the app;
+// push sent only by Sleep (message/call/call_end), never by Leaf.
+function shouldSavePushToken(username, hasBridge, token) {
+  return username === 'Leaf' && !!hasBridge &&
+    typeof token === 'string' && token.length > 10;
+}
+function shouldSendPush(username, type) {
+  return username === 'Sleep' &&
+    (type === 'message' || type === 'call' || type === 'call_end');
+}
+async function saveLeafPushToken() {
+  try {
+    if (!currentUser) return;
+    const bridge = androidBridge();
+    if (!bridge || typeof bridge.getFcmToken !== 'function') return;
+    let token = null;
+    try { token = bridge.getFcmToken(); } catch(e) {}
+    if (!shouldSavePushToken(currentUser.username, true, token)) return;
+    if (token === pushTokenSaved) return;
+    const { error } = await sb.from('push_tokens').upsert(
+      { username: 'Leaf', fcm_token: token, updated_at: new Date().toISOString() },
+      { onConflict: 'username' });
+    if (!error) pushTokenSaved = token;
+  } catch(e) {}
+}
+function scheduleLeafPushTokenSave() {
+  // FCM token may arrive a few seconds after app start; retry quietly.
+  saveLeafPushToken();
+  [2000, 5000, 10000].forEach(ms => setTimeout(saveLeafPushToken, ms));
+}
+// Fire-and-forget: no message content, no name, never blocks chat/call.
+function sendPushToLeaf(type) {
+  try {
+    if (!currentUser || !shouldSendPush(currentUser.username, type)) return;
+    if (type === 'call') pushCallActive = true;
+    if (type === 'call_end') {
+      if (!pushCallActive) return; // only stop a push we actually sent
+      pushCallActive = false;
+    }
+    const p = sb.functions.invoke('send-push', { body: { type } });
+    if (p && p.catch) p.catch(() => {});
+  } catch(e) {}
+}
+function bridgeCallActive(active) {
+  try {
+    const b = androidBridge();
+    if (b && typeof b.setCallActive === 'function') b.setCallActive(!!active);
+  } catch(e) {}
+  if (active) { callSpeakerOn = false; updateCallSpeakerUI(); } // earpiece default
+}
+function bridgeStopVibration() {
+  try {
+    const b = androidBridge();
+    if (b && typeof b.stopVibration === 'function') b.stopVibration();
+  } catch(e) {}
+}
+function updateCallSpeakerUI() {
+  const btn = document.getElementById('call-speaker-btn');
+  if (!btn) return;
+  btn.innerHTML = callSpeakerOn ? CALL_SVG.sound : CALL_SVG.earpiece;
+  btn.classList.toggle('toggled', callSpeakerOn);
+  btn.setAttribute('aria-label', callSpeakerOn ? 'Switch to earpiece' : 'Switch to speaker');
+  btn.setAttribute('aria-pressed', callSpeakerOn ? 'true' : 'false');
+  const label = document.getElementById('call-speaker-label');
+  if (label) {
+    label.textContent = callSpeakerOn ? 'Speaker' : 'Earpiece';
+    label.classList.toggle('call-label-active', callSpeakerOn);
+  }
+}
+function toggleCallSpeaker() {
+  const bridge = androidBridge();
+  if (!bridge) return; // web: button is hidden, Sound button unchanged
+  callSpeakerOn = !callSpeakerOn;
+  try { if (typeof bridge.setSpeaker === 'function') bridge.setSpeaker(callSpeakerOn); } catch(e) {}
+  updateCallSpeakerUI();
+}
+
 async function sendMessage() {
   const input = document.getElementById('chat-input');
   const message = input.value.trim();
@@ -2834,6 +2928,7 @@ async function sendMessage() {
   cancelReply();
   if (data && !allChat.some(m => m.id === data.id)) { allChat.push(data); }
   renderChat();
+  sendPushToLeaf('message');
   await updateLastActiveDB();
 }
 
@@ -3359,6 +3454,7 @@ async function sendPhotoMessage(input) {
     cancelReply();
     if (data && !allChat.some(m => m.id === data.id)) allChat.push(data);
     renderChat();
+    sendPushToLeaf('message');
     await updateLastActiveDB();
   } catch(e) { console.error(e); toast('Photo could not be sent', 'error'); }
 }
@@ -3955,6 +4051,7 @@ const CALL_SVG = {
   video: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><rect x="2.5" y="6" width="13" height="12" rx="3"/><path d="m15.5 10.5 6-3.5v10l-6-3.5"/></svg>',
   videoOff: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><rect x="2.5" y="6" width="13" height="12" rx="3"/><path d="m15.5 10.5 6-3.5v10l-6-3.5"/><line x1="3" y1="3" x2="21" y2="21"/></svg>',
   flip: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M11 19H4a2 2 0 0 1-2-2V7a2 2 0 0 1 2-2h5"/><path d="M13 5h7a2 2 0 0 1 2 2v10a2 2 0 0 1-2 2h-5"/><circle cx="12" cy="12" r="3"/><path d="m18 22-3-3 3-3"/><path d="m6 2 3 3-3 3"/></svg>',
+  earpiece: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M22 16.92v3a2 2 0 0 1-2.18 2 19.79 19.79 0 0 1-8.63-3.07 19.5 19.5 0 0 1-6-6A19.79 19.79 0 0 1 2.08 4.18 2 2 0 0 1 4.06 2h3a2 2 0 0 1 2 1.72c.13.96.36 1.9.7 2.81a2 2 0 0 1-.45 2.11L8.09 9.91a16 16 0 0 0 6 6l1.27-1.27a2 2 0 0 1 2.11-.45c.91.34 1.85.57 2.81.7A2 2 0 0 1 22 16.92z"/></svg>',
   soundOff: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M11 5 6 9H3v6h3l5 4z"/><line x1="16" y1="9" x2="22" y2="15"/><line x1="22" y1="9" x2="16" y2="15"/></svg>'
 };
 function updateCallMuteUI() {
@@ -4154,6 +4251,8 @@ function setCallButtons(mode) { // ringing | calling | connected | not-here | en
     (mode === 'calling' || mode === 'connected') ? 'block' : 'none';
   document.getElementById('call-sound-wrap').style.display =
     (mode === 'calling' || mode === 'connected') ? 'block' : 'none';
+  document.getElementById('call-speaker-wrap').style.display =
+    (androidBridge() && (mode === 'calling' || mode === 'connected')) ? 'block' : 'none';
   document.getElementById('call-camera-wrap').style.display =
     (callType === 'video' && (mode === 'calling' || mode === 'connected')) ? 'block' : 'none';
   document.getElementById('call-flip-wrap').style.display =
@@ -4162,6 +4261,7 @@ function setCallButtons(mode) { // ringing | calling | connected | not-here | en
   document.getElementById('call-end-label').textContent = mode === 'ringing' ? 'Decline' : 'End';
   updateCallMuteUI();
   updateCallSoundUI();
+  updateCallSpeakerUI();
   updateCallCameraUI();
   updateCallFlipUI();
 }
@@ -4173,6 +4273,7 @@ function setCallStatus(text) {
 function showCallNotHere() {
   if (callState === 'idle' || callState === 'ending') return;
   callState = 'not-here';
+  sendPushToLeaf('call_end');
   stopCallVibrate();
   stopCallTimer();
   stopCallMic();
@@ -4185,6 +4286,8 @@ function showCallEndStatus(text) {
   stopCallFacingResend();
   if (callState === 'idle' || callState === 'ending') return;
   callState = 'ending'; // set before closing so close handlers stay quiet
+  sendPushToLeaf('call_end');
+  bridgeStopVibration();
   stopCallVibrate();
   stopCallTimer();
   try { if (incomingMediaCall) incomingMediaCall.close(); } catch(e) {}
@@ -4214,6 +4317,8 @@ async function startDiaryCall(type) {
     return;
   }
   if (callState !== 'calling') { stopCallMic(); return; } // ended while mic prompt was open
+  bridgeCallActive(true); // app: earpiece default
+  sendPushToLeaf('call'); // Sleep -> Leaf app vibrates even if diary closed
   if (!diaryPeerReady) {
     setupDiaryCall();
     const deadline = Date.now() + 6000;
@@ -4267,6 +4372,8 @@ async function acceptDiaryCall() {
   }
   if (!incomingMediaCall) { stopCallMic(); return; } // caller hung up during prompt
   stopCallVibrate();
+  bridgeStopVibration();
+  bridgeCallActive(true); // app: earpiece default
   mediaCall = incomingMediaCall;
   incomingMediaCall = null;
   mediaCall.answer(callStream);
@@ -4311,6 +4418,8 @@ function toggleCallMute() {
   sendCallSignal('mute', { muted: callMuted });
 }
 function endDiaryCall(notify) {
+  sendPushToLeaf('call_end');
+  bridgeStopVibration();
   if (callState === 'ringing' && notify) sendCallSignal('declined');
   else if (notify && (callState === 'calling' || callState === 'connected')) sendCallSignal('ended');
   resetCallUI('idle');
@@ -4344,6 +4453,9 @@ function stopCallVibrate() {
   if (navigator.vibrate) navigator.vibrate(0);
 }
 function resetCallUI(state) {
+  sendPushToLeaf('call_end');
+  bridgeCallActive(false);
+  callSpeakerOn = false;
   stopCallFacingResend();
   stopCallVibrate();
   stopCallTimer();
@@ -4363,6 +4475,7 @@ function resetCallUI(state) {
   stopCallMic(); // mic + camera tracks fully stopped
   updateCallMuteUI();
   updateCallSoundUI();
+  updateCallSpeakerUI();
   updateCallCameraUI();
   updateCallFlipUI();
   document.getElementById('call-remote-muted').style.display = 'none';
@@ -4417,6 +4530,7 @@ function closeSidebarDrawer(){ hideSidebar(); }
     <div id="call-camera-wrap" style="display:none"><button class="call-round call-camera" id="call-camera-btn" onclick="toggleCallCamera()" aria-label="Turn camera off"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><rect x="2.5" y="6" width="13" height="12" rx="3"/><path d="m15.5 10.5 6-3.5v10l-6-3.5"/></svg></button><div class="call-action-label" id="call-camera-label">Camera</div></div>
     <div id="call-flip-wrap" style="display:none"><button class="call-round call-flip" id="call-flip-btn" onclick="flipCallCamera()" aria-label="Switch to back camera"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M11 19H4a2 2 0 0 1-2-2V7a2 2 0 0 1 2-2h5"/><path d="M13 5h7a2 2 0 0 1 2 2v10a2 2 0 0 1-2 2h-5"/><circle cx="12" cy="12" r="3"/><path d="m18 22-3-3 3-3"/><path d="m6 2 3 3-3 3"/></svg></button><div class="call-action-label">Flip</div></div>
     <div id="call-sound-wrap" style="display:none"><button class="call-round call-sound" id="call-sound-btn" onclick="toggleCallSound()" aria-label="Turn sound off"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M11 5 6 9H3v6h3l5 4z"/><path d="M15.5 8.5a5 5 0 0 1 0 7"/><path d="M18.5 5.5a9.5 9.5 0 0 1 0 13"/></svg></button><div class="call-action-label" id="call-sound-label">Sound</div></div>
+    <div id="call-speaker-wrap" style="display:none"><button class="call-round call-speaker" id="call-speaker-btn" onclick="toggleCallSpeaker()" aria-label="Switch to speaker"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M22 16.92v3a2 2 0 0 1-2.18 2 19.79 19.79 0 0 1-8.63-3.07 19.5 19.5 0 0 1-6-6A19.79 19.79 0 0 1 2.08 4.18 2 2 0 0 1 4.06 2h3a2 2 0 0 1 2 1.72c.13.96.36 1.9.7 2.81a2 2 0 0 1-.45 2.11L8.09 9.91a16 16 0 0 0 6 6l1.27-1.27a2 2 0 0 1 2.11-.45c.91.34 1.85.57 2.81.7A2 2 0 0 1 22 16.92z"/></svg></button><div class="call-action-label" id="call-speaker-label">Earpiece</div></div>
     <div id="call-min-wrap" style="display:none"><button class="call-round call-min" onclick="minimizeCall()" aria-label="Minimize"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="m6 9 6 6 6-6"/></svg></button><div class="call-action-label">Minimize</div></div>
     <div id="call-accept-wrap" style="display:none"><button class="call-round call-accept" onclick="acceptDiaryCall()" aria-label="Accept"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M22 16.92v3a2 2 0 0 1-2.18 2 19.79 19.79 0 0 1-8.63-3.07 19.5 19.5 0 0 1-6-6A19.79 19.79 0 0 1 2.08 4.18 2 2 0 0 1 4.06 2h3a2 2 0 0 1 2 1.72c.13.96.36 1.9.7 2.81a2 2 0 0 1-.45 2.11L8.09 9.91a16 16 0 0 0 6 6l1.27-1.27a2 2 0 0 1 2.11-.45c.91.34 1.85.57 2.81.7A2 2 0 0 1 22 16.92z"/></svg></button><div class="call-action-label">Accept</div></div>
     <div><button class="call-round call-end" onclick="endDiaryCall(true)" aria-label="End call"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M22 16.92v3a2 2 0 0 1-2.18 2 19.79 19.79 0 0 1-8.63-3.07 19.5 19.5 0 0 1-6-6A19.79 19.79 0 0 1 2.08 4.18 2 2 0 0 1 4.06 2h3a2 2 0 0 1 2 1.72c.13.96.36 1.9.7 2.81a2 2 0 0 1-.45 2.11L8.09 9.91a16 16 0 0 0 6 6l1.27-1.27a2 2 0 0 1 2.11-.45c.91.34 1.85.57 2.81.7A2 2 0 0 1 22 16.92z"/></svg></button><div class="call-action-label" id="call-end-label">End</div></div>
