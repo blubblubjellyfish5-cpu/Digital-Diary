@@ -367,7 +367,12 @@ select.form-input:focus{border-color:var(--accent4);outline:none;}
 .la-pill .avatar-sm{width:28px;height:28px;border-radius:50%;font-size:12px;font-weight:700;background:var(--accent1);color:var(--accent4);display:flex;align-items:center;justify-content:center;overflow:hidden;flex-shrink:0;}
 .la-pill .avatar-sm img{width:100%;height:100%;object-fit:cover;border-radius:50%;}
 .la-pill-name{font-size:12px;font-weight:600;color:var(--text);line-height:1.2;}
-.la-pill-time{font-size:10px;color:var(--text3);}
+.la-pill-time{font-size:10px;color:var(--text3);display:flex;align-items:center;gap:4px;}
+.la-pill-time .la-dot{width:7px;height:7px;border-radius:50%;flex-shrink:0;}
+.la-pill-time .la-dot-on{background:#22c55e;}
+.la-pill-time .la-dot-off{background:#a3a3a3;}
+.la-pill-time.la-time-online{color:#16a34a;font-weight:600;}
+[data-theme="dark"] .la-pill-time.la-time-online{color:#4ade80;}
 .la-online-ring{box-shadow:0 0 0 2px #22c55e;}
 
 /* Home status row */
@@ -1470,6 +1475,9 @@ document.addEventListener('visibilitychange', () => {
   if (document.visibilityState === 'visible') {
     onTabReturn();
     try { startOnlineHeartbeat(); } catch(e) {} // immediate signal + resume 8s heartbeat
+    // Background timers are throttled: refresh presence UI immediately.
+    try { updateOnlineStatusUI(); } catch(e) {}
+    try { renderLastActive(); } catch(e) {}
   } else {
     try { stopOnlineHeartbeat(); } catch(e) {} // background tab = not online
   }
@@ -2033,21 +2041,30 @@ function renderReminders() {
 function renderLastActive() {
   const el = document.getElementById('last-active-list');
   if (!el) return;
+  if (currentUser && typeof ensureLastSeenTick === 'function') ensureLastSeenTick();
   if (!allUsers.length) { el.innerHTML = '<span style="font-size:12px;color:var(--text3)">No users yet</span>'; return; }
   el.innerHTML = allUsers.map(u => {
     // Other user: synced with the 8s heartbeat (Online / Last seen ...).
     // Own pill (and never-seen fallback): existing last_active behaviour.
     const presence = (currentUser && u.username !== currentUser.username &&
       typeof dashboardPresence === 'function') ? dashboardPresence(u.username) : null;
+    const isOther = !!(currentUser && u.username !== currentUser.username);
+    // No heartbeat ever received on this device: still use the same
+    // 'Last seen ...' wording as the synced status, from last_active.
+    const fallbackTs = u.last_active ? new Date(u.last_active).getTime() : 0;
     const isOnline = presence ? presence.online
-      : (u.last_active && (Date.now() - new Date(u.last_active).getTime()) < 5 * 60 * 1000);
+      : (!isOther && fallbackTs && (Date.now() - fallbackTs) < 5 * 60 * 1000);
     const timeText = presence ? presence.text
-      : (u.last_active ? timeAgo(u.last_active) : 'Never');
+      : (isOther && fallbackTs && typeof formatLastSeen === 'function'
+          ? formatLastSeen(Date.now(), fallbackTs)
+          : (u.last_active ? timeAgo(u.last_active) : 'Never'));
+    const dot = isOther
+      ? `<span class="la-dot ${isOnline ? 'la-dot-on' : 'la-dot-off'}"></span>` : '';
     return `<div class="la-pill ${isOnline ? 'la-online-ring' : ''}">
       <div class="avatar-sm" id="la-avatar-${u.username}">${u.username[0].toUpperCase()}</div>
       <div>
         <div class="la-pill-name">${esc(u.username)}</div>
-        <div class="la-pill-time">${esc(timeText)}</div>
+        <div class="la-pill-time ${isOnline ? 'la-time-online' : ''}">${dot}<span>${esc(timeText)}</span></div>
       </div>
     </div>`;
   }).join('');
@@ -2601,13 +2618,16 @@ function startOnlineHeartbeat() {
   }
   sendOnlineSignal(); // immediate
   onlineHeartbeatTimer = setInterval(sendOnlineSignal, ONLINE_HEARTBEAT_MS);
-  if (!lastSeenTickTimer) {
-    // Keep 'Last seen X minutes ago' current while the page stays open.
-    lastSeenTickTimer = setInterval(() => {
-      try { updateOnlineStatusUI(); } catch(e) {}
-      try { renderLastActive(); } catch(e) {}
-    }, 60000);
-  }
+  ensureLastSeenTick();
+}
+function ensureLastSeenTick() {
+  if (lastSeenTickTimer || !currentUser) return;
+  // Keep 'Last seen X minutes ago' current while the page stays open,
+  // even if the realtime channel is slow to subscribe.
+  lastSeenTickTimer = setInterval(() => {
+    try { updateOnlineStatusUI(); } catch(e) {}
+    try { renderLastActive(); } catch(e) {}
+  }, 60000);
 }
 function stopOnlineHeartbeat() {
   clearInterval(onlineHeartbeatTimer); onlineHeartbeatTimer = null;
@@ -2959,6 +2979,10 @@ function showPage(name) {
   document.getElementById('nav-' + name)?.classList.add('active');
   const mnav = document.getElementById('mnav-' + name);
   if (mnav) mnav.classList.add('active');
+  if (name === 'home') {
+    try { updateOnlineStatusUI(); } catch(e) {} // also re-renders dashboard
+    try { renderLastActive(); } catch(e) {}
+  }
   if (name === 'chat') {
     // The page has just become visible, so scroll measurements are valid now
     // (renderChat ran against a hidden, zero-height list before this). Render
@@ -3528,6 +3552,7 @@ let callType = 'voice'; // voice | video
 let callCameraOn = true; // my camera (video calls only)
 let callRemoteCameraOn = true; // other side camera, via signal + track events
 let callFacingMode = 'user'; // user (front) | environment (back); front every new call
+let callRemoteFacingMode = 'user'; // other side's camera, via facing signal/metadata
 let callFlipBusy = false;
 async function shaHex(text) {
   const buf = await crypto.subtle.digest('SHA-256', new TextEncoder().encode(text));
@@ -3654,7 +3679,14 @@ function wireDataConn(conn) {
       document.getElementById('call-remote-muted').style.display = msg.muted ? 'inline-flex' : 'none';
     } else if (msg.type === 'camera') {
       callRemoteCameraOn = !!msg.on;
+      if (msg.facing === 'user' || msg.facing === 'environment') callRemoteFacingMode = msg.facing;
       updateCallVideoUI();
+    } else if (msg.type === 'facing') {
+      // Front camera mirrored, back camera normal (text must read correctly).
+      if (msg.facing === 'user' || msg.facing === 'environment') {
+        callRemoteFacingMode = msg.facing;
+        updateCallVideoUI();
+      }
     } else if (msg.type === 'declined') {
       showCallEndStatus('Call declined');
     } else if (msg.type === 'ended') {
@@ -3673,6 +3705,8 @@ function sendCallSignal(type, extra) {
 }
 function nextCallFacingMode(mode) { return mode === 'environment' ? 'user' : 'environment'; }
 function callSelfMirrorTransform(mode) { return mode === 'environment' ? 'none' : 'scaleX(-1)'; }
+function callRemoteMirrorTransform(mode) { return mode === 'environment' ? 'none' : 'scaleX(-1)'; }
+function sendCallFacing() { sendCallSignal('facing', { facing: callFacingMode }); }
 function callVideoConstraints(facing, exact) {
   return {
     facingMode: exact ? { exact: facing } : facing,
@@ -3823,6 +3857,7 @@ function updateCallVideoUI() {
     remote.srcObject = callRemoteStream;
     const r = remote.play(); if (r && r.catch) r.catch(() => {});
   }
+  remote.style.transform = callRemoteMirrorTransform(callRemoteFacingMode);
   remote.classList.toggle('show', showRemote);
   overlay.classList.toggle('video-live', showRemote);
   const selfTrack = callStream && callStream.getVideoTracks()
@@ -3873,7 +3908,7 @@ async function toggleCallCamera() {
       return;
     }
   }
-  sendCallSignal('camera', { on: callCameraOn });
+  sendCallSignal('camera', { on: callCameraOn, facing: callFacingMode });
   updateCallVideoUI();
 }
 async function flipCallCamera() {
@@ -3884,6 +3919,7 @@ async function flipCallCamera() {
   const target = nextCallFacingMode(callFacingMode);
   if (!callCameraOn) { // remember the choice; camera-on will use it
     callFacingMode = target;
+    sendCallFacing();
     updateCallVideoUI();
     return;
   }
@@ -3915,7 +3951,7 @@ async function flipCallCamera() {
           if (!callGone()) {
             callCameraOn = false;
             if (sender) { try { await sender.replaceTrack(null); } catch(err) {} }
-            sendCallSignal('camera', { on: false });
+            sendCallSignal('camera', { on: false, facing: callFacingMode });
           }
         }
         if (!callGone()) toast('Camera could not be switched', 'error');
@@ -3930,6 +3966,7 @@ async function flipCallCamera() {
       if (t !== newTrack) { try { t.stop(); } catch(e) {} callStream.removeTrack(t); }
     });
     callFacingMode = target;
+    sendCallFacing(); // receiver un-mirrors back camera / mirrors front
     const self = document.getElementById('call-self-video');
     if (self) self.srcObject = null; // force self-view onto the new track
   } finally {
@@ -3998,6 +4035,7 @@ async function startDiaryCall(type) {
   if (callState !== 'idle') return;
   callType = type === 'video' ? 'video' : 'voice';
   callFacingMode = 'user';
+  callRemoteFacingMode = 'user';
   callCameraOn = callType === 'video';
   callRemoteCameraOn = true;
   callState = 'calling';
@@ -4028,8 +4066,8 @@ async function startDiaryCall(type) {
   }
   otherPeerId = presence.peerId;
   setCallStatus('Waiting to receive\u2026');
-  sendCallSignal('ringing', { callType });
-  mediaCall = diaryPeer.call(otherPeerId, callStream, { metadata: { callType } });
+  sendCallSignal('ringing', { callType, facing: callFacingMode });
+  mediaCall = diaryPeer.call(otherPeerId, callStream, { metadata: { callType, facing: callFacingMode } });
   if (!mediaCall) { showCallEndStatus('Call could not connect'); return; }
   wireMediaCall(mediaCall);
 }
@@ -4039,6 +4077,8 @@ function onIncomingCall(call) {
   if (call.peer) otherPeerId = call.peer;
   callType = (call.metadata && call.metadata.callType === 'video') ? 'video' : 'voice';
   callFacingMode = 'user';
+  callRemoteFacingMode = (call.metadata && call.metadata.facing === 'environment')
+    ? 'environment' : 'user';
   callCameraOn = callType === 'video';
   callRemoteCameraOn = true;
   callState = 'ringing';
@@ -4065,6 +4105,7 @@ async function acceptDiaryCall() {
   incomingMediaCall = null;
   mediaCall.answer(callStream);
   wireMediaCall(mediaCall);
+  if (callType === 'video') sendCallFacing();
   setCallStatus('Connecting\u2026');
   setCallButtons('calling');
 }
@@ -4085,7 +4126,10 @@ function wireMediaCall(call) {
     updateCallVideoUI();
     startCallTimer();
     sendCallSignal('mute', { muted: callMuted });
-    if (callType === 'video') sendCallSignal('camera', { on: callCameraOn });
+    if (callType === 'video') {
+      sendCallSignal('camera', { on: callCameraOn, facing: callFacingMode });
+      sendCallFacing();
+    }
   });
   call.on('close', () => {
     if (callState === 'connected' || callState === 'calling') showCallEndStatus('Call ended');
@@ -4144,6 +4188,7 @@ function resetCallUI(state) {
   callAudioOff = false; // next call starts with sound on
   callType = 'voice';
   callFacingMode = 'user';
+  callRemoteFacingMode = 'user';
   callFlipBusy = false;
   callCameraOn = true;
   callRemoteCameraOn = true;
