@@ -3263,9 +3263,8 @@ let mediaCall = null, dataConn = null, incomingMediaCall = null, callStream = nu
 let callTimerInt = null, callStartedAt = 0, callMuted = false, callState = 'idle'; // idle|calling|ringing|connected|not-here|ending
 let callEndTimer = null;
 let vibrateInt = null;
-let callSpeakerOn = false; // phone default: earpiece (false) / speaker (true)
-let callRemoteStream = null, callAudioCtx = null, callAudioSource = null;
-let callRouteToken = 0; // guards async route switches against races
+let callAudioOff = false; // incoming audio muted by me (deafen); default on every call
+let callRemoteStream = null;
 async function shaHex(text) {
   const buf = await crypto.subtle.digest('SHA-256', new TextEncoder().encode(text));
   return Array.from(new Uint8Array(buf)).map(b => b.toString(16).padStart(2, '0')).join('');
@@ -3422,138 +3421,39 @@ function stopCallMic() {
     callStream = null;
   }
 }
-// Phone-like = earpiece exists. Tablets/laptops stay on normal speaker, no toggle.
-function isPhoneLikeCallDevice(env) {
-  const ua = (env && env.ua) || '';
-  const touch = (env && env.maxTouchPoints) || 0;
-  const minSide = Math.min((env && env.screenW) || 9999, (env && env.screenH) || 9999);
-  if (/iPad|Tablet|PlayBook|Silk/i.test(ua)) return false;
-  if (/iPhone|iPod/i.test(ua)) return true;
-  if (/Android/i.test(ua)) return /Mobile/i.test(ua); // Android tablets omit "Mobile"
-  return touch > 0 && minSide <= 480;
+// Incoming-audio mute (deafen): plain element playback, muted + volume 0
+// while off so the other side is fully silent. My mic is unaffected.
+function callAudioOutputState(off) {
+  return { muted: !!off, volume: off ? 0 : 1 };
 }
-function callDeviceEnv() {
-  return {
-    ua: navigator.userAgent || '',
-    maxTouchPoints: navigator.maxTouchPoints || 0,
-    screenW: (window.screen && screen.width) || window.innerWidth || 9999,
-    screenH: (window.screen && screen.height) || window.innerHeight || 9999
-  };
-}
-function isPhoneLike() { return isPhoneLikeCallDevice(callDeviceEnv()); }
-// Pick an audio-output device for earpiece vs speaker from enumerateDevices() output.
-function pickCallSink(devices, speakerOn) {
-  const outs = (devices || []).filter(d => d && d.kind === 'audiooutput');
-  if (!outs.length) return null;
-  const byLabel = re => outs.find(d => re.test(d.label || ''));
-  if (speakerOn) {
-    return byLabel(/speaker|loudspeaker/i) ||
-           outs.find(d => d.deviceId === 'default') || null;
-  }
-  return byLabel(/earpiece|receiver|handset|communications/i) ||
-         outs.find(d => d.deviceId === 'communications') || null;
-}
-// Routing plan (pure, unit-tested): which layers to try, in order.
-function callRoutePlan(phone, speakerOn) {
-  if (!phone) return ['element'];
-  if (speakerOn) return ['element-sink', 'element'];
-  return ['element-sink', 'context', 'element'];
-}
-function stopCallContextRoute() {
-  if (callAudioSource) { try { callAudioSource.disconnect(); } catch(e) {} callAudioSource = null; }
-  if (callAudioCtx) {
-    const ctx = callAudioCtx; callAudioCtx = null;
-    try { const r = ctx.close(); if (r && r.catch) r.catch(() => {}); } catch(e) {}
-  }
-}
-function playRemoteElement(audio, muted) {
+function applyCallAudioOff() {
+  const audio = document.getElementById('call-remote-audio');
   if (!audio) return;
-  audio.muted = !!muted;
+  const st = callAudioOutputState(callAudioOff);
+  audio.muted = st.muted;
+  audio.volume = st.volume;
+}
+function playRemoteElement(audio) {
+  if (!audio) return;
   if (callRemoteStream && audio.srcObject !== callRemoteStream) audio.srcObject = callRemoteStream;
+  applyCallAudioOff(); // honour a toggle made before the stream arrived
   const r = audio.play(); if (r && r.catch) r.catch(() => {});
 }
-async function tryElementSink(audio, speakerOn) {
-  if (!audio || typeof audio.setSinkId !== 'function' ||
-      !navigator.mediaDevices || !navigator.mediaDevices.enumerateDevices) return false;
-  try {
-    const devices = await navigator.mediaDevices.enumerateDevices();
-    const sink = pickCallSink(devices, speakerOn);
-    if (!sink) return false;
-    await audio.setSinkId(sink.deviceId);
-    return true;
-  } catch(e) { return false; }
-}
-async function tryContextRoute(token) {
-  // Alternative route: remote stream through an AudioContext. Some phones
-  // treat this as voice audio and use the earpiece; others ignore it.
-  // The element stays attached but muted (Chrome needs it attached for
-  // WebRTC audio to flow into the context; muted prevents double audio).
-  const Ctx = window.AudioContext || window.webkitAudioContext;
-  if (!Ctx || !callRemoteStream) return false;
-  try {
-    stopCallContextRoute();
-    const ctx = new Ctx();
-    callAudioCtx = ctx;
-    if (ctx.resume) { try { await ctx.resume(); } catch(e) {} }
-    if (token !== callRouteToken) { stopCallContextRoute(); return false; }
-    if (typeof ctx.setSinkId === 'function') {
-      const candidates = ['communications'];
-      try {
-        const devices = await navigator.mediaDevices.enumerateDevices();
-        const sink = pickCallSink(devices, false);
-        if (sink && sink.deviceId) candidates.push(sink.deviceId);
-      } catch(e) {}
-      for (const id of candidates) {
-        try { await ctx.setSinkId(id); break; } catch(e) {}
-      }
-      if (token !== callRouteToken) { stopCallContextRoute(); return false; }
-    }
-    const source = ctx.createMediaStreamSource(callRemoteStream);
-    source.connect(ctx.destination);
-    callAudioSource = source;
-    return true;
-  } catch(e) { stopCallContextRoute(); return false; }
-}
-async function applyCallAudioRoute() {
-  const token = ++callRouteToken;
-  const audio = document.getElementById('call-remote-audio');
-  const plan = callRoutePlan(isPhoneLike(), callSpeakerOn);
-  if (!callRemoteStream) return; // state recorded; applied when stream arrives
-  for (const layer of plan) {
-    if (token !== callRouteToken) return;
-    if (layer === 'element-sink') {
-      if (await tryElementSink(audio, callSpeakerOn)) {
-        if (token !== callRouteToken) return;
-        stopCallContextRoute();
-        playRemoteElement(audio, false);
-        return;
-      }
-    } else if (layer === 'context') {
-      playRemoteElement(audio, true); // attached + muted while context carries audio
-      if (await tryContextRoute(token)) return;
-    } else { // element fallback: plain playback, silent failure
-      stopCallContextRoute();
-      playRemoteElement(audio, false);
-      return;
-    }
-  }
-}
-function stopCallAudioRoute() {
-  callRouteToken++; // cancel any in-flight route switch
-  stopCallContextRoute();
+function stopCallRemoteAudio() {
   callRemoteStream = null;
   const audio = document.getElementById('call-remote-audio');
   if (audio) {
     try { audio.pause(); } catch(e) {}
     audio.srcObject = null;
     audio.muted = false;
+    audio.volume = 1;
   }
 }
 const CALL_SVG = {
   mic: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><rect x="9" y="2" width="6" height="12" rx="3"/><path d="M5 10a7 7 0 0 0 14 0"/><path d="M12 19v3"/></svg>',
   micOff: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><rect x="9" y="2" width="6" height="12" rx="3"/><path d="M5 10a7 7 0 0 0 14 0"/><path d="M12 19v3"/><line x1="3" y1="3" x2="21" y2="21"/></svg>',
-  speaker: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M11 5 6 9H3v6h3l5 4z"/><path d="M15.5 8.5a5 5 0 0 1 0 7"/><path d="M18.5 5.5a9.5 9.5 0 0 1 0 13"/></svg>',
-  earpiece: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M11 5 6 9H3v6h3l5 4z"/><path d="M15.5 9.5a3.5 3.5 0 0 1 0 5"/></svg>'
+  sound: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M11 5 6 9H3v6h3l5 4z"/><path d="M15.5 8.5a5 5 0 0 1 0 7"/><path d="M18.5 5.5a9.5 9.5 0 0 1 0 13"/></svg>',
+  soundOff: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M11 5 6 9H3v6h3l5 4z"/><line x1="16" y1="9" x2="22" y2="15"/><line x1="22" y1="9" x2="16" y2="15"/></svg>'
 };
 function updateCallMuteUI() {
   const btn = document.getElementById('call-mute-btn');
@@ -3568,20 +3468,24 @@ function updateCallMuteUI() {
   mini.innerHTML = CALL_SVG.micOff;
   mini.style.display = callMuted ? 'inline-flex' : 'none';
 }
-function updateCallSpeakerUI() {
-  const btn = document.getElementById('call-speaker-btn');
+function updateCallSoundUI() {
+  const btn = document.getElementById('call-sound-btn');
   if (!btn) return;
-  btn.innerHTML = callSpeakerOn ? CALL_SVG.speaker : CALL_SVG.earpiece;
-  btn.classList.toggle('toggled', callSpeakerOn);
-  btn.setAttribute('aria-label', callSpeakerOn ? 'Switch to earpiece' : 'Switch to speaker');
-  document.getElementById('call-speaker-label').textContent = callSpeakerOn ? 'Speaker' : 'Earpiece';
+  btn.innerHTML = callAudioOff ? CALL_SVG.soundOff : CALL_SVG.sound;
+  btn.classList.toggle('toggled', callAudioOff);
+  btn.setAttribute('aria-label', callAudioOff ? 'Turn sound on' : 'Turn sound off');
+  btn.setAttribute('aria-pressed', callAudioOff ? 'true' : 'false');
+  const label = document.getElementById('call-sound-label');
+  label.textContent = callAudioOff ? 'Sound off' : 'Sound';
+  label.classList.toggle('call-label-active', callAudioOff);
+  const note = document.getElementById('call-audio-off');
+  if (note) note.style.display =
+    (callAudioOff && (callState === 'calling' || callState === 'connected')) ? 'inline-flex' : 'none';
 }
-async function toggleCallSpeaker() {
-  callSpeakerOn = !callSpeakerOn;
-  updateCallSpeakerUI();
-  // Best-effort routing; if the browser cannot switch output, fail silently
-  // and keep the state the user chose. No popup.
-  try { await applyCallAudioRoute(); } catch(e) {}
+function toggleCallSound() {
+  callAudioOff = !callAudioOff;
+  applyCallAudioOff();
+  updateCallSoundUI();
 }
 function showCallOverlay(status) {
   const other = otherDiaryUser();
@@ -3595,12 +3499,12 @@ function setCallButtons(mode) { // ringing | calling | connected | not-here | en
   document.getElementById('call-accept-wrap').style.display = mode === 'ringing' ? 'block' : 'none';
   document.getElementById('call-mute-wrap').style.display =
     (mode === 'calling' || mode === 'connected') ? 'block' : 'none';
-  document.getElementById('call-speaker-wrap').style.display =
-    ((mode === 'calling' || mode === 'connected') && isPhoneLike()) ? 'block' : 'none';
+  document.getElementById('call-sound-wrap').style.display =
+    (mode === 'calling' || mode === 'connected') ? 'block' : 'none';
   document.getElementById('call-min-wrap').style.display = mode === 'connected' ? 'block' : 'none';
   document.getElementById('call-end-label').textContent = mode === 'ringing' ? 'Decline' : 'End';
   updateCallMuteUI();
-  updateCallSpeakerUI();
+  updateCallSoundUI();
 }
 function setCallStatus(text) {
   document.getElementById('call-status').textContent = text;
@@ -3627,7 +3531,7 @@ function showCallEndStatus(text) {
   try { if (mediaCall) mediaCall.close(); } catch(e) {}
   incomingMediaCall = null; mediaCall = null;
   stopCallMic();
-  stopCallAudioRoute();
+  stopCallRemoteAudio();
   showCallOverlay(text);
   setCallButtons('ending');
   if (callEndTimer) clearTimeout(callEndTimer);
@@ -3701,10 +3605,7 @@ function wireMediaCall(call) {
     callRemoteStream = stream;
     const audio = document.getElementById('call-remote-audio');
     audio.srcObject = stream;
-    // Phone + earpiece: start muted so there is no speaker blip while the
-    // earpiece route is applied; routing unmutes if it falls back.
-    playRemoteElement(audio, isPhoneLike() && !callSpeakerOn);
-    applyCallAudioRoute();
+    playRemoteElement(audio); // applies audio-off if toggled before stream
     callState = 'connected';
     document.getElementById('call-status').textContent = 'Connected';
     setCallButtons('connected');
@@ -3765,13 +3666,13 @@ function resetCallUI(state) {
   try { if (mediaCall) mediaCall.close(); } catch(e) {}
   incomingMediaCall = null; mediaCall = null;
   callMuted = false;
-  callSpeakerOn = false; // next call starts on earpiece again (phones)
+  callAudioOff = false; // next call starts with sound on
   stopCallMic();
   updateCallMuteUI();
-  updateCallSpeakerUI();
+  updateCallSoundUI();
   document.getElementById('call-remote-muted').style.display = 'none';
   document.getElementById('call-timer').textContent = '';
-  stopCallAudioRoute(); // disconnect context route, clear remote audio
+  stopCallRemoteAudio(); // clear remote audio
   document.getElementById('call-overlay').classList.remove('active');
   document.getElementById('call-mini').classList.remove('active');
 }
@@ -3811,11 +3712,12 @@ function closeSidebarDrawer(){ hideSidebar(); }
   <div class="call-avatar" id="call-avatar">?</div>
   <div class="call-name" id="call-name">Call</div>
   <div class="call-mute-note" id="call-remote-muted"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><rect x="9" y="2" width="6" height="12" rx="3"/><path d="M5 10a7 7 0 0 0 14 0"/><path d="M12 19v3"/><line x1="3" y1="3" x2="21" y2="21"/></svg><span id="call-remote-muted-text">Muted</span></div>
+  <div class="call-mute-note" id="call-audio-off"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M11 5 6 9H3v6h3l5 4z"/><line x1="16" y1="9" x2="22" y2="15"/><line x1="22" y1="9" x2="16" y2="15"/></svg><span>Audio off</span></div>
   <div class="call-status" id="call-status"></div>
   <div class="call-timer" id="call-timer"></div>
   <div class="call-actions">
     <div id="call-mute-wrap" style="display:none"><button class="call-round call-mute" id="call-mute-btn" onclick="toggleCallMute()" aria-label="Mute"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><rect x="9" y="2" width="6" height="12" rx="3"/><path d="M5 10a7 7 0 0 0 14 0"/><path d="M12 19v3"/></svg></button><div class="call-action-label" id="call-mute-label">Mute</div></div>
-    <div id="call-speaker-wrap" style="display:none"><button class="call-round call-speaker" id="call-speaker-btn" onclick="toggleCallSpeaker()" aria-label="Switch to speaker"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M11 5 6 9H3v6h3l5 4z"/><path d="M15.5 9.5a3.5 3.5 0 0 1 0 5"/></svg></button><div class="call-action-label" id="call-speaker-label">Earpiece</div></div>
+    <div id="call-sound-wrap" style="display:none"><button class="call-round call-sound" id="call-sound-btn" onclick="toggleCallSound()" aria-label="Turn sound off"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M11 5 6 9H3v6h3l5 4z"/><path d="M15.5 8.5a5 5 0 0 1 0 7"/><path d="M18.5 5.5a9.5 9.5 0 0 1 0 13"/></svg></button><div class="call-action-label" id="call-sound-label">Sound</div></div>
     <div id="call-min-wrap" style="display:none"><button class="call-round call-min" onclick="minimizeCall()" aria-label="Minimize"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="m6 9 6 6 6-6"/></svg></button><div class="call-action-label">Minimize</div></div>
     <div id="call-accept-wrap" style="display:none"><button class="call-round call-accept" onclick="acceptDiaryCall()" aria-label="Accept"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M22 16.92v3a2 2 0 0 1-2.18 2 19.79 19.79 0 0 1-8.63-3.07 19.5 19.5 0 0 1-6-6A19.79 19.79 0 0 1 2.08 4.18 2 2 0 0 1 4.06 2h3a2 2 0 0 1 2 1.72c.13.96.36 1.9.7 2.81a2 2 0 0 1-.45 2.11L8.09 9.91a16 16 0 0 0 6 6l1.27-1.27a2 2 0 0 1 2.11-.45c.91.34 1.85.57 2.81.7A2 2 0 0 1 22 16.92z"/></svg></button><div class="call-action-label">Accept</div></div>
     <div><button class="call-round call-end" onclick="endDiaryCall(true)" aria-label="End call"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M22 16.92v3a2 2 0 0 1-2.18 2 19.79 19.79 0 0 1-8.63-3.07 19.5 19.5 0 0 1-6-6A19.79 19.79 0 0 1 2.08 4.18 2 2 0 0 1 4.06 2h3a2 2 0 0 1 2 1.72c.13.96.36 1.9.7 2.81a2 2 0 0 1-.45 2.11L8.09 9.91a16 16 0 0 0 6 6l1.27-1.27a2 2 0 0 1 2.11-.45c.91.34 1.85.57 2.81.7A2 2 0 0 1 22 16.92z"/></svg></button><div class="call-action-label" id="call-end-label">End</div></div>
