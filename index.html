@@ -215,11 +215,11 @@ select.form-input:focus{border-color:var(--accent4);outline:none;}
 .empty p{font-size:14px;}
 
 /* Toast */
-#toast-container{position:fixed;bottom:24px;right:24px;z-index:9999;display:flex;flex-direction:column;gap:10px;}
-.toast{background:var(--text);color:var(--bg);padding:12px 20px;border-radius:var(--radius-sm);font-size:13px;font-weight:500;box-shadow:var(--shadow2);animation:slideIn .3s ease;display:flex;align-items:center;gap:8px;}
-.toast.success{background:#22c55e;color:#fff;}
-.toast.error{background:#ef4444;color:#fff;}
-@keyframes slideIn{from{transform:translateX(60px);opacity:0;}to{transform:translateX(0);opacity:1;}}
+#toast-container{position:fixed;bottom:28px;left:50%;transform:translateX(-50%);z-index:9999;display:flex;flex-direction:column;align-items:center;gap:8px;pointer-events:none;width:max-content;max-width:92vw;}
+.toast{background:rgba(38,38,38,.96);color:#fff;padding:10px 18px;border-radius:99px;font-size:13.5px;font-weight:500;line-height:1.35;text-align:center;box-shadow:0 8px 28px rgba(0,0,0,.28);animation:toastIn .28s ease;max-width:92vw;transition:opacity .3s ease,transform .3s ease;}
+.toast.success,.toast.error{background:rgba(38,38,38,.96);color:#fff;}
+.toast.hide{opacity:0;transform:translateY(8px);}
+@keyframes toastIn{from{transform:translateY(12px);opacity:0;}to{transform:translateY(0);opacity:1;}}
 
 /* Section heading */
 .section-heading{font-size:13px;font-weight:700;color:var(--text2);text-transform:uppercase;letter-spacing:.08em;margin-bottom:14px;}
@@ -387,12 +387,16 @@ select.form-input:focus{border-color:var(--accent4);outline:none;}
 [data-theme="dark"] #auto-logout-warning{background:linear-gradient(135deg,#422006,#57340a);color:#fcd34d;border-color:#d97706;}
 
 /* Confirmation dialog */
-.confirm-overlay{position:fixed;inset:0;background:rgba(10,5,30,0.5);z-index:2000;display:none;align-items:center;justify-content:center;backdrop-filter:blur(4px);}
+.confirm-overlay{position:fixed;inset:0;background:rgba(0,0,0,.55);z-index:2000;display:none;align-items:center;justify-content:center;padding:20px;}
 .confirm-overlay.open{display:flex;}
-.confirm-box{background:var(--bg);border:1.5px solid var(--card-border);border-radius:18px;padding:28px 28px 22px;max-width:380px;width:90%;box-shadow:0 8px 48px rgba(180,60,50,0.2);text-align:center;}
-.confirm-box h3{font-size:17px;font-weight:700;margin-bottom:10px;}
-.confirm-box p{font-size:13px;color:var(--text2);margin-bottom:22px;line-height:1.6;}
-.confirm-actions{display:flex;gap:10px;justify-content:center;}
+.confirm-box{background:var(--bg);border-radius:16px;padding:24px 0 0;width:min(320px,92vw);box-shadow:0 16px 48px rgba(0,0,0,.32);text-align:center;overflow:hidden;animation:confirmPop .18s ease-out;}
+@keyframes confirmPop{from{transform:scale(.96);opacity:0;}to{transform:scale(1);opacity:1;}}
+.confirm-box h3{font-size:16px;font-weight:700;color:var(--text);margin:0 24px 8px;}
+.confirm-box p{font-size:13px;color:var(--text2);margin:0 24px 20px;line-height:1.55;}
+.confirm-actions{display:flex;flex-direction:column;}
+.confirm-actions .btn{width:100%;border:none;border-top:1px solid var(--card-border);border-radius:0;background:transparent;padding:14px 16px;font-size:14px;font-weight:500;color:var(--text);cursor:pointer;}
+.confirm-actions .btn:hover{background:var(--bg3);}
+.confirm-actions #confirm-ok-btn{color:#ed4956;font-weight:700;}
 
 /* Chat select mode */
 .chat-select-bar{display:none;align-items:center;justify-content:space-between;padding:10px 20px;background:var(--bg3);border-bottom:1px solid var(--card-border);gap:10px;flex-wrap:wrap;}
@@ -481,8 +485,8 @@ select.form-input:focus{border-color:var(--accent4);outline:none;}
   .grid-2,.grid-3{grid-template-columns:1fr;}
   .modal{padding:20px 16px;}
   .chat-container{height:calc(100vh - 200px);}
-  #toast-container{bottom:80px;right:12px;left:12px;}
-  .toast{font-size:12px;padding:10px 14px;}
+  #toast-container{bottom:84px;}
+  .toast{font-size:13px;padding:10px 16px;}
   #auto-logout-warning{bottom:100px;font-size:12px;}
 }
 @media(max-width:480px){
@@ -1014,8 +1018,8 @@ body.chat-open .chat-container{margin:0;}
     <h3 id="confirm-title">Are you sure?</h3>
     <p id="confirm-msg">This action cannot be undone.</p>
     <div class="confirm-actions">
-      <button class="btn btn-ghost" onclick="confirmCancel()">Cancel</button>
-      <button class="btn btn-danger" id="confirm-ok-btn" onclick="confirmOk()">Delete</button>
+      <button class="btn" id="confirm-ok-btn" onclick="confirmOk()">Delete</button>
+      <button class="btn" onclick="confirmCancel()">Cancel</button>
     </div>
   </div>
 </div>
@@ -1233,7 +1237,7 @@ window.addEventListener('DOMContentLoaded', () => {
       // Old login from before the one-time clear: discard it and stay on
       // the login screen. A fresh login stores the current epoch.
       sessionStorage.removeItem('diary_user');
-      toast('Please log in again.', '');
+      toast('Please log in again', '');
     }
   }
   document.getElementById('login-password').addEventListener('keydown', e => {
@@ -1353,7 +1357,7 @@ function currentCallState() {
 function doIdleLogout() {
   hideLogoutWarning();
   logout(); // same path as manual logout: presence stops, peer destroyed, session cleared
-  toast('You were logged out after 1 hour of inactivity.', 'error');
+  toast('Logged out after 1 hour of inactivity', '');
 }
 function checkInactivity() {
   if (!currentUser || !lastActivityAt) return false;
@@ -1497,17 +1501,17 @@ async function uploadAvatar(input) {
   if (!file) return;
   if (file.size > 2 * 1024 * 1024) { toast('Image must be under 2 MB', 'error'); return; }
   const allowed = ['image/jpeg','image/jpg','image/png','image/webp'];
-  if (!allowed.includes(file.type)) { toast('Only JPG, PNG, WebP allowed', 'error'); return; }
+  if (!allowed.includes(file.type)) { toast('Only JPG, PNG or WebP images', 'error'); return; }
   const ext = file.name.split('.').pop().toLowerCase();
   const path = `${currentUser.username}.${ext}`;
-  toast('Uploading...', '');
+  toast('Uploading', '');
   const { error } = await sb.storage.from('profile-pictures').upload(path, file, { upsert: true, contentType: file.type });
-  if (error) { console.error(error); toast('Upload failed: ' + error.message, 'error'); return; }
+  if (error) { console.error(error); toast('Upload failed', 'error'); return; }
   profilePicCache[currentUser.username] = null;
   await loadProfilePic(currentUser.username);
   setAvatarEl(document.getElementById('sidebar-avatar'), currentUser.username);
   setAvatarEl(document.getElementById('settings-avatar'), currentUser.username);
-  toast('Profile picture updated!', 'success');
+  toast('Profile picture updated', 'success');
   renderUpdates();
   renderChat();
   renderHome();
@@ -1881,7 +1885,7 @@ async function saveUserNote(username) {
     if (!error && res.data) userNotes[username] = res.data;
   }
 
-  if (error) { console.error('saveUserNote:', error); toast('Failed to save note', 'error'); return; }
+  if (error) { console.error('saveUserNote:', error); toast('Note could not be saved', 'error'); return; }
 
   noteUnsaved[username] = false;
   noteOriginalContent[username] = content;
@@ -1890,7 +1894,7 @@ async function saveUserNote(username) {
   if (unsavedEl) unsavedEl.style.display = 'none';
   if (saveBtn) saveBtn.style.display = 'none';
   renderUserNoteCard(username);
-  toast('Note saved!', 'success');
+  toast('Note saved', 'success');
   await updateLastActiveDB();
 }
 
@@ -1899,7 +1903,7 @@ async function acknowledgeNote(username) {
   if (!note || !note.id) return;
   const now = new Date().toISOString();
   const { error } = await sb.from('shared_note').update({ acknowledged_by: currentUser.username, acknowledged_at: now }).eq('id', note.id);
-  if (error) { console.error('acknowledgeNote:', error); toast('Failed to acknowledge', 'error'); return; }
+  if (error) { console.error('acknowledgeNote:', error); toast('Could not acknowledge', 'error'); return; }
   // Update local state for the note owner's record
   userNotes[username] = { ...note, acknowledged_by: currentUser.username, acknowledged_at: now };
   // Re-render viewer's card (the one we just acknowledged)
@@ -2005,22 +2009,22 @@ async function saveUpdate() {
   const category = document.getElementById('update-category').value;
   const mood = document.getElementById('update-mood').value;
   const pinned = document.getElementById('update-pinned').checked;
-  if (!content) { toast('Please write something!', 'error'); return; }
+  if (!content) { toast('Write something first', 'error'); return; }
   if (id) {
     const u = allUpdates.find(x => x.id === id);
     const now = new Date();
     const created = new Date(u.created_at);
     if ((now - created) > 10 * 60 * 1000) { toast('Editing locked after 10 minutes', 'error'); return; }
     const { error } = await sb.from('updates').update({ content, category, mood, pinned }).eq('id', id);
-    if (error) { console.error(error); toast('Failed to update', 'error'); return; }
+    if (error) { console.error(error); toast('Changes could not be saved', 'error'); return; }
   } else {
     const { error } = await sb.from('updates').insert({ author: currentUser.username, content, category, mood, pinned, seen_by: [], created_at: new Date().toISOString() });
-    if (error) { console.error(error); toast('Failed to post', 'error'); return; }
+    if (error) { console.error(error); toast('Could not post', 'error'); return; }
     await updateLastActiveDB();
   }
   closeModal('update-modal');
   await loadUpdates();
-  toast('Update saved!', 'success');
+  toast('Update saved', 'success');
 }
 
 function setUpdateFilter(f, btn) {
@@ -2104,7 +2108,7 @@ function confirmDeleteUpdate(id) {
 
 async function deleteUpdate(id) {
   const { error } = await sb.from('updates').delete().eq('id', id);
-  if (error) { console.error(error); toast('Failed to delete', 'error'); return; }
+  if (error) { console.error(error); toast('Could not delete', 'error'); return; }
   allUpdates = allUpdates.filter(u => u.id !== id);
   renderUpdates();
   toast('Deleted', 'success');
@@ -2150,7 +2154,7 @@ async function submitReply() {
   const content = document.getElementById('reply-input').value.trim();
   if (!content || !currentReplyUpdateId) return;
   const { data, error } = await sb.from('update_replies').insert({ update_id: currentReplyUpdateId, author: currentUser.username, content, created_at: new Date().toISOString() }).select().maybeSingle();
-  if (error) { console.error(error); toast('Failed to send reply', 'error'); return; }
+  if (error) { console.error(error); toast('Reply could not be sent', 'error'); return; }
   if (data) {
     if (!allReplies[currentReplyUpdateId]) allReplies[currentReplyUpdateId] = [];
     allReplies[currentReplyUpdateId].push(data);
@@ -2159,7 +2163,7 @@ async function submitReply() {
   renderRepliesModal(currentReplyUpdateId);
   renderUpdates();
   await updateLastActiveDB();
-  toast('Reply sent!', 'success');
+  toast('Reply sent', 'success');
 }
 
 function confirmDeleteReply(replyId, updateId) {
@@ -2168,7 +2172,7 @@ function confirmDeleteReply(replyId, updateId) {
 
 async function deleteReply(replyId, updateId) {
   const { error } = await sb.from('update_replies').delete().eq('id', replyId);
-  if (error) { console.error(error); toast('Failed to delete reply', 'error'); return; }
+  if (error) { console.error(error); toast('Reply could not be deleted', 'error'); return; }
   // Remove from local state
   if (allReplies[updateId]) allReplies[updateId] = allReplies[updateId].filter(r => r.id !== replyId);
   // Remove from UI
@@ -2328,11 +2332,11 @@ function confirmDeleteSingleMessage(msgId) {
       const target = allChat.find(m => m.id === msgId);
       if (target && target.image_path) { try { await sb.storage.from('chat-photos').remove([target.image_path]); } catch(e) {} }
       const { error } = await sb.from('chat_messages').delete().eq('id', msgId);
-      if (error) { console.error(error); toast('Failed to delete', 'error'); return; }
+      if (error) { console.error(error); toast('Could not delete', 'error'); return; }
       allChat = allChat.filter(m => m.id !== msgId);
       renderChat();
       toast('Message deleted', 'success');
-    } catch(e) { console.error(e); toast('Error deleting message', 'error'); }
+    } catch(e) { console.error(e); toast('Message could not be deleted', 'error'); }
   });
 }
 
@@ -2374,7 +2378,7 @@ function deleteSelectedMessages() {
       const paths = allChat.filter(m => ids.includes(m.id) && m.image_path).map(m => m.image_path);
       if (paths.length) { try { await sb.storage.from('chat-photos').remove(paths); } catch(e) {} }
       const { error } = await sb.from('chat_messages').delete().in('id', ids);
-      if (error) { console.error(error); toast('Failed to delete messages', 'error'); return; }
+      if (error) { console.error(error); toast('Messages could not be deleted', 'error'); return; }
       allChat = allChat.filter(m => !ids.includes(m.id));
       chatSelected.clear();
       chatSelectMode = false;
@@ -2383,7 +2387,7 @@ function deleteSelectedMessages() {
       renderChat();
       scrollChatToBottom();
       toast(`${count} message${count > 1 ? 's' : ''} deleted`, 'success');
-    } catch(e) { console.error(e); toast('Error deleting messages', 'error'); }
+    } catch(e) { console.error(e); toast('Messages could not be deleted', 'error'); }
   });
 }
 
@@ -2399,9 +2403,9 @@ async function sendMessage() {
     // SQL setup not run yet: send as a normal message instead of failing.
     delete row.reply_to;
     ({ data, error } = await sb.from('chat_messages').insert(row).select().maybeSingle());
-    if (!error) toast('Reply needs the SQL setup first. Message sent normally.', '');
+    if (!error) toast('Reply is not available yet. Message sent', '');
   }
-  if (error) { console.error(error); toast('Failed to send', 'error'); input.value = message; return; }
+  if (error) { console.error(error); toast('Message could not be sent', 'error'); input.value = message; return; }
   cancelReply();
   if (data && !allChat.some(m => m.id === data.id)) { allChat.push(data); }
   renderChat();
@@ -2437,18 +2441,18 @@ async function saveReminder() {
   const description = document.getElementById('reminder-desc').value.trim();
   const deadline = document.getElementById('reminder-deadline').value || null;
   const pinned = document.getElementById('reminder-pinned').checked;
-  if (!title) { toast('Please enter a title', 'error'); return; }
+  if (!title) { toast('Enter a title', 'error'); return; }
   if (id) {
     const { error } = await sb.from('reminders').update({ title, description, deadline, pinned }).eq('id', id);
-    if (error) { console.error(error); toast('Failed to update', 'error'); return; }
+    if (error) { console.error(error); toast('Changes could not be saved', 'error'); return; }
   } else {
     const { error } = await sb.from('reminders').insert({ title, description, deadline, pinned, author: currentUser.username, created_at: new Date().toISOString() });
-    if (error) { console.error(error); toast('Failed to save', 'error'); return; }
+    if (error) { console.error(error); toast('Reminder could not be saved', 'error'); return; }
     await updateLastActiveDB();
   }
   closeModal('reminder-modal');
   await loadReminders();
-  toast('Reminder saved!', 'success');
+  toast('Reminder saved', 'success');
 }
 
 function confirmDeleteReminder(id) {
@@ -2457,7 +2461,7 @@ function confirmDeleteReminder(id) {
 
 async function deleteReminder(id) {
   const { error } = await sb.from('reminders').delete().eq('id', id);
-  if (error) { console.error(error); toast('Failed to delete', 'error'); return; }
+  if (error) { console.error(error); toast('Could not delete', 'error'); return; }
   allReminders = allReminders.filter(r => r.id !== id);
   renderReminders();
   toast('Deleted', 'success');
@@ -2561,7 +2565,7 @@ async function exportSelectedData() {
   const includeNotes = document.getElementById('export-notes')?.checked;
 
   if (!includeUpdates && !includeChat && !includeReminders && !includeNotes) {
-    toast('Please select at least one item to export', 'error');
+    toast('Select at least one item', 'error');
     return;
   }
 
@@ -2580,7 +2584,7 @@ async function exportSelectedData() {
   a.download = `digital-diary-export-${new Date().toISOString().slice(0,10)}.json`;
   a.click();
   closeModal('export-modal');
-  toast('Data exported!', 'success');
+  toast('Data exported', 'success');
 }
 
 // ===================== THEME =====================
@@ -2677,7 +2681,7 @@ function deleteCurrentMail() {
   if (!id) return;
   showConfirm('Delete this mail?', 'It will be removed from the diary only. The original email stays safe in Gmail.', 'Delete', async () => {
     const { error } = await sb.from('mails').delete().eq('id', id);
-    if (error) { console.error('delete mail:', error.message, error.code); toast('Could not delete mail', 'error'); return; }
+    if (error) { console.error('delete mail:', error.message, error.code); toast('Mail could not be deleted', 'error'); return; }
     allMails = allMails.filter(m => m.id !== id);
     currentMailId = null;
     closeModal('mail-modal');
@@ -2742,7 +2746,7 @@ function toast(msg, type) {
   el.className = 'toast' + (type ? ' ' + type : '');
   el.textContent = msg;
   c.appendChild(el);
-  setTimeout(() => { el.style.opacity = '0'; el.style.transition = 'opacity .3s'; setTimeout(() => el.remove(), 300); }, 2800);
+  setTimeout(() => { el.classList.add('hide'); setTimeout(() => el.remove(), 320); }, 2600);
 }
 
 function openModal(id) { document.getElementById(id).classList.add('open'); }
@@ -2759,7 +2763,7 @@ async function refreshAll() {
   renderUpdates();
   renderChat();
   updateLastSync();
-  toast('Refreshed!', 'success');
+  toast('Refreshed', 'success');
 }
 
 // Close modal on overlay click
@@ -2829,12 +2833,12 @@ async function setReaction(msgId, emoji) {
   if (!m) return;
   const next = (m.reaction === emoji) ? null : emoji;
   const { error } = await sb.from('chat_messages').update({ reaction: next }).eq('id', m.id);
-  if (error) { toast('Reactions need the SQL setup first.', 'error'); return; }
+  if (error) { toast('Reactions are not available yet', 'error'); return; }
   m.reaction = next;
   renderChat();
 }
 async function toggleReaction(msgId) { openReactionBar(msgId); }
-const REACTION_EMOJIS = ['❤️','😂','🙃','🙄','😢','😏','😁','👀','🌝','🌚','🫩','🙂','🫣','🙈'];
+const REACTION_EMOJIS = ['❤️','😂','😌','🙃','🙄','😢','😏','😁','👀','🌝','🌚','🫩','🙂','🫣','🙈'];
 let reactionTargetId = null;
 function openReactionBar(msgId, anchorEl) {
   const m = allChat.find(x => String(x.id) === String(msgId));
@@ -2905,19 +2909,19 @@ async function sendPhotoMessage(input) {
   const file = input.files && input.files[0];
   input.value = '';
   if (!file) return;
-  toast('Compressing and sending photo...', '');
+  toast('Uploading', '');
   try {
     const blob = await compressPhoto(file);
     const path = currentUser.username + '/' + Date.now() + '.jpg';
     const { error: upErr } = await sb.storage.from('chat-photos').upload(path, blob, { contentType: 'image/jpeg' });
-    if (upErr) { toast('Photos need the SQL setup first.', 'error'); return; }
+    if (upErr) { toast('Photos are not available yet', 'error'); return; }
     const caption = document.getElementById('chat-input').value.trim();
     const row = { author: currentUser.username, message: caption, image_path: path, created_at: new Date().toISOString() };
     if (replyingTo) row.reply_to = replyingTo.id;
     const { data, error } = await sb.from('chat_messages').insert(row).select().maybeSingle();
     if (error) {
       try { await sb.storage.from('chat-photos').remove([path]); } catch(e) {}
-      toast('Photos need the SQL setup first.', 'error');
+      toast('Photos are not available yet', 'error');
       return;
     }
     document.getElementById('chat-input').value = '';
@@ -2925,7 +2929,7 @@ async function sendPhotoMessage(input) {
     if (data && !allChat.some(m => m.id === data.id)) allChat.push(data);
     renderChat();
     await updateLastActiveDB();
-  } catch(e) { console.error(e); toast('Photo could not be sent. Please try again.', 'error'); }
+  } catch(e) { console.error(e); toast('Photo could not be sent', 'error'); }
 }
 
 
@@ -3184,7 +3188,7 @@ async function changeChatWallpaper(input) {
     cropState = { portrait: { zoom: 1, cx: .5, cy: .5 }, landscape: { zoom: 1, cx: .5, cy: .5 } };
     document.getElementById('wallpaper-crop-modal').classList.add('open');
     switchCropTab('portrait');
-  } catch(e) { console.error(e); toast('That image could not be opened. Please try another.', 'error'); }
+  } catch(e) { console.error(e); toast('That image could not be opened', 'error'); }
 }
 function cancelWallpaperCrop() {
   document.getElementById('wallpaper-crop-modal').classList.remove('open');
@@ -3229,7 +3233,7 @@ async function saveWallpaperCrop() {
     toast('Wallpaper updated', 'success');
   } catch(e) {
     console.error(e);
-    toast('Wallpaper could not be updated. Please try again.', 'error');
+    toast('Wallpaper could not be updated', 'error');
   } finally {
     btn.disabled = false; btn.textContent = 'Save wallpaper';
   }
@@ -3240,14 +3244,14 @@ async function removeChatWallpaper() {
     // settings are kept on purpose, so the next wallpaper keeps blur/opacity
     const { error } = await sb.storage.from('chat-photos')
       .remove([WALLPAPER_PORTRAIT_PATH, WALLPAPER_LANDSCAPE_PATH, WALLPAPER_PATH]);
-    if (error) { toast('Wallpaper could not be removed. Please try again.', 'error'); return; }
+    if (error) { toast('Wallpaper could not be removed', 'error'); return; }
     Object.keys(wallpaperBlobs).forEach(k => {
       if (wallpaperBlobs[k]) URL.revokeObjectURL(wallpaperBlobs[k].url);
       wallpaperBlobs[k] = null;
     });
     clearWallpaper();
     toast('Wallpaper removed', 'success');
-  } catch(e) { console.error(e); toast('Wallpaper could not be removed. Please try again.', 'error'); }
+  } catch(e) { console.error(e); toast('Wallpaper could not be removed', 'error'); }
 }
 
 // ---------- Voice call (PeerJS / WebRTC, no PIN: identity from login) ----------
@@ -3255,7 +3259,8 @@ let diaryPeer = null, diaryPeerReady = false, myPeerId = null, otherPeerId = nul
 let callPresenceTimer = null, callPresencePath = null, callPresenceListenersOn = false;
 let callPeerBase = null, callPeerUserHash = null, callPresenceLastAt = 0;
 let mediaCall = null, dataConn = null, incomingMediaCall = null, callStream = null;
-let callTimerInt = null, callStartedAt = 0, callMuted = false, callState = 'idle'; // idle|calling|ringing|connected
+let callTimerInt = null, callStartedAt = 0, callMuted = false, callState = 'idle'; // idle|calling|ringing|connected|not-here|ending
+let callEndTimer = null;
 let vibrateInt = null;
 let callSpeakerOn = false; // phone default: earpiece (false) / speaker (true)
 async function shaHex(text) {
@@ -3355,8 +3360,7 @@ function createDiaryPeer(retriesLeft) {
     if (err.type === 'unavailable-id' && retriesLeft > 0) {
       createDiaryPeer(retriesLeft - 1); // fresh random suffix, try again
     } else if (err.type === 'peer-unavailable' && callState === 'calling') {
-      toast('The other person is not in the diary right now.', 'error');
-      resetCallUI('idle');
+      showCallNotHere();
     }
   });
   diaryPeer.on('disconnected', () => { try { diaryPeer.reconnect(); } catch(e) {} });
@@ -3378,11 +3382,9 @@ function wireDataConn(conn) {
       document.getElementById('call-remote-muted').style.display = msg.muted ? 'inline-flex' : 'none';
       document.getElementById('call-mini-muted').style.display = msg.muted ? 'inline-flex' : 'none';
     } else if (msg.type === 'declined') {
-      toast('Call declined', '');
-      resetCallUI('idle');
+      showCallEndStatus('Call declined');
     } else if (msg.type === 'ended') {
-      toast('Call ended', '');
-      resetCallUI('idle');
+      showCallEndStatus('Call ended');
     }
   });
 }
@@ -3488,7 +3490,7 @@ async function toggleCallSpeaker() {
   if (!ok) {
     callSpeakerOn = previous; // keep UI honest when the device cannot switch
     updateCallSpeakerUI();
-    toast('Speaker switching is not supported on this device.', '');
+    toast('Speaker switching is not supported on this device', '');
     return;
   }
   updateCallSpeakerUI();
@@ -3501,33 +3503,79 @@ function showCallOverlay(status) {
   document.getElementById('call-overlay').classList.add('active');
   document.getElementById('call-mini').classList.remove('active');
 }
-function setCallButtons(mode) { // ringing | calling | connected
+function setCallButtons(mode) { // ringing | calling | connected | not-here | ending
   document.getElementById('call-accept-wrap').style.display = mode === 'ringing' ? 'block' : 'none';
-  document.getElementById('call-mute-wrap').style.display = mode === 'ringing' ? 'none' : 'block';
+  document.getElementById('call-mute-wrap').style.display =
+    (mode === 'calling' || mode === 'connected') ? 'block' : 'none';
   document.getElementById('call-speaker-wrap').style.display =
-    (mode !== 'ringing' && isPhoneLike()) ? 'block' : 'none';
+    ((mode === 'calling' || mode === 'connected') && isPhoneLike()) ? 'block' : 'none';
   document.getElementById('call-min-wrap').style.display = mode === 'connected' ? 'block' : 'none';
   document.getElementById('call-end-label').textContent = mode === 'ringing' ? 'Decline' : 'End';
   updateCallMuteUI();
   updateCallSpeakerUI();
 }
+function setCallStatus(text) {
+  document.getElementById('call-status').textContent = text;
+}
+// Other user is not in the diary: stay on the call screen, mic released,
+// until the caller taps End. No popup.
+function showCallNotHere() {
+  if (callState === 'idle' || callState === 'ending') return;
+  callState = 'not-here';
+  stopCallVibrate();
+  stopCallTimer();
+  stopCallMic();
+  showCallOverlay('Calling\u2026 user is not here');
+  setCallButtons('not-here');
+}
+// Declined / ended / failed: show the result on the call screen briefly,
+// then close. No popup.
+function showCallEndStatus(text) {
+  if (callState === 'idle' || callState === 'ending') return;
+  callState = 'ending'; // set before closing so close handlers stay quiet
+  stopCallVibrate();
+  stopCallTimer();
+  try { if (incomingMediaCall) incomingMediaCall.close(); } catch(e) {}
+  try { if (mediaCall) mediaCall.close(); } catch(e) {}
+  incomingMediaCall = null; mediaCall = null;
+  stopCallMic();
+  showCallOverlay(text);
+  setCallButtons('ending');
+  if (callEndTimer) clearTimeout(callEndTimer);
+  callEndTimer = setTimeout(() => { callEndTimer = null; resetCallUI('idle'); }, 1500);
+}
 async function startDiaryCall() {
   if (callState !== 'idle') return;
-  if (!diaryPeerReady) { toast('Call is getting ready, one moment...', ''); setupDiaryCall(); return; }
-  try { await getCallMic(); } catch(e) { toast('Please allow microphone access to make a call.', 'error'); return; }
+  callState = 'calling';
+  showCallOverlay('Calling\u2026');
+  setCallButtons('calling');
+  try { await getCallMic(); } catch(e) {
+    resetCallUI('idle');
+    toast('Microphone access is needed for calls', 'error');
+    return;
+  }
+  if (callState !== 'calling') { stopCallMic(); return; } // ended while mic prompt was open
+  if (!diaryPeerReady) {
+    setupDiaryCall();
+    const deadline = Date.now() + 6000;
+    while (!diaryPeerReady && callState === 'calling' && Date.now() < deadline) {
+      await new Promise(r => setTimeout(r, 250));
+    }
+    if (callState !== 'calling') { stopCallMic(); return; }
+    if (!diaryPeerReady) { showCallNotHere(); return; }
+  }
   const presence = await fetchOtherCallPresence();
-  if (!presence) { stopCallMic(); toast('The other person is not in the diary right now.', 'error'); return; }
+  if (callState !== 'calling') { stopCallMic(); return; }
+  if (!presence) { showCallNotHere(); return; }
   if (otherPeerId !== presence.peerId && dataConn) {
     try { dataConn.close(); } catch(e) {}
     dataConn = null; // signals must go to the same device we are calling
   }
   otherPeerId = presence.peerId;
-  callState = 'calling';
-  showCallOverlay('Calling...');
-  setCallButtons('calling');
+  setCallStatus('Waiting to receive\u2026');
   sendCallSignal('ringing');
   mediaCall = diaryPeer.call(otherPeerId, callStream);
-  if (!mediaCall) { toast('Call could not connect. Please try again.', 'error'); resetCallUI('idle'); return; }
+  if (!mediaCall) { showCallEndStatus('Call could not connect'); return; }
   wireMediaCall(mediaCall);
 }
 function onIncomingCall(call) {
@@ -3541,17 +3589,22 @@ function onIncomingCall(call) {
     navigator.vibrate([400, 200, 400, 200, 400]);
     vibrateInt = setInterval(() => navigator.vibrate([400, 200, 400]), 1600);
   }
-  call.on('close', () => { if (callState === 'ringing') resetCallUI('idle'); });
+  call.on('close', () => { if (callState === 'ringing') showCallEndStatus('Call ended'); });
 }
 async function acceptDiaryCall() {
   if (!incomingMediaCall) return;
-  try { await getCallMic(); } catch(e) { toast('Please allow microphone access.', 'error'); return; }
+  try { await getCallMic(); } catch(e) {
+    sendCallSignal('declined');
+    resetCallUI('idle');
+    toast('Microphone access is needed for calls', 'error');
+    return;
+  }
   stopCallVibrate();
   mediaCall = incomingMediaCall;
   incomingMediaCall = null;
   mediaCall.answer(callStream);
   wireMediaCall(mediaCall);
-  document.getElementById('call-status').textContent = 'Connecting...';
+  setCallStatus('Connecting\u2026');
   setCallButtons('calling');
 }
 function wireMediaCall(call) {
@@ -3566,8 +3619,10 @@ function wireMediaCall(call) {
     startCallTimer();
     sendCallSignal('mute', { muted: callMuted });
   });
-  call.on('close', () => { if (callState === 'connected' || callState === 'calling') resetCallUI('idle'); });
-  call.on('error', () => { toast('Call connection problem', 'error'); resetCallUI('idle'); });
+  call.on('close', () => {
+    if (callState === 'connected' || callState === 'calling') showCallEndStatus('Call ended');
+  });
+  call.on('error', () => { showCallEndStatus('Call could not connect'); });
 }
 function toggleCallMute() {
   if (!callStream) return;
@@ -3578,7 +3633,7 @@ function toggleCallMute() {
 }
 function endDiaryCall(notify) {
   if (callState === 'ringing' && notify) sendCallSignal('declined');
-  else if (notify && callState !== 'idle') sendCallSignal('ended');
+  else if (notify && (callState === 'calling' || callState === 'connected')) sendCallSignal('ended');
   resetCallUI('idle');
 }
 function minimizeCall() {
@@ -3610,10 +3665,11 @@ function stopCallVibrate() {
 function resetCallUI(state) {
   stopCallVibrate();
   stopCallTimer();
+  if (callEndTimer) { clearTimeout(callEndTimer); callEndTimer = null; }
+  callState = state || 'idle'; // set before closing so close handlers stay quiet
   try { if (incomingMediaCall) incomingMediaCall.close(); } catch(e) {}
   try { if (mediaCall) mediaCall.close(); } catch(e) {}
   incomingMediaCall = null; mediaCall = null;
-  callState = state || 'idle';
   callMuted = false;
   callSpeakerOn = false; // next call starts on earpiece again (phones)
   stopCallMic();
