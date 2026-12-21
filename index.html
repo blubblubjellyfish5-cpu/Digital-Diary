@@ -1221,7 +1221,7 @@ const sb = createClient(SUPABASE_URL, SUPABASE_ANON_KEY);
 // New logins store the epoch and persist/multi-device normally after that.
 // For a future one-time clear of all logins, just bump this string.
 const SESSION_EPOCH = '2026-12-21-clear-v1';
-const BUILD_VERSION = '2026-12-21-1714';
+const BUILD_VERSION = '2026-12-21-1727';
 // Pure decision, unit-tested: only a session carrying the current epoch
 // may auto-login; missing/mismatched epoch (old login) is cleared.
 function sessionEpochValid(savedUser, epoch) {
@@ -1261,6 +1261,78 @@ function inactivityLimit() {
 }
 const WARNING_BEFORE = 60 * 1000; // show warning 60s before logout
 
+// Login persistence: ONLY Leaf stays logged in across reopen (localStorage
+// + last-activity, 12h idle limit). Sleep is sessionStorage-only: closing
+// the app/browser clears it, so Sleep logs in fresh on every reopen.
+const DIARY_USER_KEY = 'diary_user';
+const DIARY_ACTIVITY_KEY = 'diary_last_activity';
+let lastPersistedActivityAt = 0;
+function saveDiarySession(user) {
+  try { sessionStorage.setItem(DIARY_USER_KEY, JSON.stringify(user)); } catch(e) {}
+  if (user && user.username === 'Leaf') {
+    try { localStorage.setItem(DIARY_USER_KEY, JSON.stringify(user)); } catch(e) {}
+  } else {
+    // Sleep never persists: drop any stale local copy too.
+    try { localStorage.removeItem(DIARY_USER_KEY); } catch(e) {}
+    try { localStorage.removeItem(DIARY_ACTIVITY_KEY); } catch(e) {}
+  }
+}
+function clearDiarySession() {
+  try { localStorage.removeItem(DIARY_USER_KEY); } catch(e) {}
+  try { sessionStorage.removeItem(DIARY_USER_KEY); } catch(e) {}
+  try { localStorage.removeItem(DIARY_ACTIVITY_KEY); } catch(e) {}
+  lastPersistedActivityAt = 0;
+}
+function loadDiarySessionRaw() {
+  let raw = null;
+  try { raw = localStorage.getItem(DIARY_USER_KEY); } catch(e) {}
+  if (raw) {
+    let u = null;
+    try { u = JSON.parse(raw); } catch(e) { u = null; }
+    if (u && u.username === 'Leaf') return { raw: raw, source: 'local' };
+    // Non-Leaf local copy (e.g. saved by the previous build): never restore.
+    try { localStorage.removeItem(DIARY_USER_KEY); } catch(e) {}
+    try { localStorage.removeItem(DIARY_ACTIVITY_KEY); } catch(e) {}
+    raw = null;
+  }
+  try { raw = sessionStorage.getItem(DIARY_USER_KEY); } catch(e) {}
+  if (raw) {
+    let u = null;
+    try { u = JSON.parse(raw); } catch(e) { u = null; }
+    // Migrate a pre-update Leaf sessionStorage login into localStorage.
+    if (u && u.username === 'Leaf') {
+      try { localStorage.setItem(DIARY_USER_KEY, raw); } catch(e) {}
+      return { raw: raw, source: 'local' };
+    }
+    return { raw: raw, source: 'session' };
+  }
+  return null;
+}
+function persistLastActivity(ts) {
+  // Only Leaf's idle clock persists across reopen; Sleep's is in-memory.
+  if (!currentUser || currentUser.username !== 'Leaf') return;
+  lastPersistedActivityAt = ts;
+  try { localStorage.setItem(DIARY_ACTIVITY_KEY, String(ts)); } catch(e) {}
+}
+function loadLastActivity() {
+  try {
+    const v = parseInt(localStorage.getItem(DIARY_ACTIVITY_KEY), 10);
+    return (v && v > 0) ? v : 0;
+  } catch(e) { return 0; }
+}
+// Pure decision, unit-tested: restore only a current-epoch session whose
+// idle time is still within the user's limit. Missing last-activity
+// (legacy session) restores and starts the idle clock from now.
+function sessionRestoreDecision(savedUser, epoch, lastActivity, now, source) {
+  // Only Leaf restores from localStorage (reopen). Sleep restores only
+  // within the same session (sessionStorage), never across reopen.
+  if (source === 'local' && (!savedUser || savedUser.username !== 'Leaf')) return 'no-persist';
+  if (!sessionEpochValid(savedUser, epoch)) return 'epoch-clear';
+  const limit = inactivityLimitFor(savedUser.username);
+  if (lastActivity && now - lastActivity >= limit) return 'idle-expired';
+  return 'restore';
+}
+
 // Unsaved notes state
 let noteUnsaved = {}; // { username: bool }
 let noteOriginalContent = {}; // { username: string }
@@ -1271,17 +1343,27 @@ let confirmCallback = null;
 // ===================== INIT =====================
 window.addEventListener('DOMContentLoaded', () => {
   applyTheme(ls('theme') || 'auto');
-  const saved = sessionStorage.getItem('diary_user');
+  const saved = loadDiarySessionRaw();
   if (saved) {
     let savedUser = null;
-    try { savedUser = JSON.parse(saved); } catch(e) { savedUser = null; }
-    if (sessionEpochValid(savedUser, SESSION_EPOCH)) {
+    try { savedUser = JSON.parse(saved.raw); } catch(e) { savedUser = null; }
+    const decision = sessionRestoreDecision(savedUser, SESSION_EPOCH, loadLastActivity(), Date.now(), saved.source);
+    if (decision === 'restore') {
       currentUser = savedUser;
+      saveDiarySession(savedUser); // keep both stores in sync
+      persistLastActivity(Date.now()); // reopening counts as activity
       initApp();
+    } else if (decision === 'no-persist') {
+      clearDiarySession(); // Sleep across reopen: fresh login, no toast
+    } else if (decision === 'idle-expired') {
+      // Idle beyond the limit while the app/browser was closed.
+      const hours = inactivityLimitFor(savedUser.username) / (60 * 60 * 1000);
+      clearDiarySession();
+      toast('Logged out after ' + hours + (hours === 1 ? ' hour' : ' hours') + ' of inactivity', '');
     } else {
       // Old login from before the one-time clear: discard it and stay on
       // the login screen. A fresh login stores the current epoch.
-      sessionStorage.removeItem('diary_user');
+      clearDiarySession();
       toast('Please log in again', '');
     }
   }
@@ -1307,7 +1389,8 @@ async function doLogin() {
     if (data.password !== password) { showErr(errEl, 'Incorrect password.'); return; }
     const safeUser = { id: data.id, username: data.username, password: data.password, last_active: data.last_active, sessionEpoch: SESSION_EPOCH };
     currentUser = safeUser;
-    sessionStorage.setItem('diary_user', JSON.stringify(safeUser));
+    saveDiarySession(safeUser);
+    persistLastActivity(Date.now());
     const { error: updateErr } = await sb.from('users').update({ last_active: new Date().toISOString() }).eq('id', safeUser.id);
     if (updateErr) console.error('last_active update error:', updateErr.message, updateErr.code);
     initApp();
@@ -1349,7 +1432,7 @@ function logout() {
     try { sb.from('push_tokens').delete().eq('username', 'Leaf').then(() => {}, () => {}); } catch(e) {}
     pushTokenSaved = null;
   }
-  sessionStorage.removeItem('diary_user');
+  clearDiarySession();
   currentUser = null;
   hideTypingIndicator();
   stopOnlineStatus();
@@ -1475,6 +1558,9 @@ function resetInactivity() {
   if (!currentUser) return;
   const now = Date.now();
   lastActivityAt = now;
+  // Persist at most every 5s so reopening after app close can enforce
+  // the idle limit from the real last-activity time.
+  if (now - lastPersistedActivityAt >= 5000) persistLastActivity(now);
   // Rescheduling timers on every mousemove/scroll tick is churn; the
   // wall-clock check uses lastActivityAt, so reschedule at most every 5s.
   if (now - lastTimerResetAt >= 5000) startInactivityTimer();
@@ -1502,7 +1588,11 @@ document.addEventListener('visibilitychange', () => {
     try { saveLeafPushToken(); } catch(e) {} // app resume: refresh token
   } else {
     try { stopOnlineHeartbeat(); } catch(e) {} // background tab = not online
+    if (currentUser && lastActivityAt) persistLastActivity(lastActivityAt);
   }
+});
+window.addEventListener('pagehide', () => {
+  if (currentUser && lastActivityAt) persistLastActivity(lastActivityAt);
 });
 window.addEventListener('focus', () => {
   onTabReturn();
@@ -3242,7 +3332,8 @@ async function updateLastActiveDB() {
   const now = new Date().toISOString();
   await sb.from('users').update({ last_active: now }).eq('id', currentUser.id);
   currentUser.last_active = now;
-  sessionStorage.setItem('diary_user', JSON.stringify(currentUser));
+  if (!currentUser.sessionEpoch) currentUser.sessionEpoch = SESSION_EPOCH;
+  saveDiarySession(currentUser);
 }
 
 // ===================== UTILS =====================
