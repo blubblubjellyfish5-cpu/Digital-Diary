@@ -1233,7 +1233,7 @@ const sb = createClient(SUPABASE_URL, SUPABASE_ANON_KEY);
 // New logins store the epoch and persist/multi-device normally after that.
 // For a future one-time clear of all logins, just bump this string.
 const SESSION_EPOCH = '2026-12-21-clear-v1';
-const BUILD_VERSION = '2026-12-21-1900';
+const BUILD_VERSION = '2026-12-21-1905';
 // Pure decision, unit-tested: only a session carrying the current epoch
 // may auto-login; missing/mismatched epoch (old login) is cleared.
 function sessionEpochValid(savedUser, epoch) {
@@ -1456,7 +1456,7 @@ function logout() {
   hideTypingIndicator();
   stopOnlineStatus();
   notifSeenIds = new Set(); notifSeeded = false;
-  lastTypingSentAt = 0; lastTypingValue = '';
+  lastTypingSentAt = 0; lastTypingValue = ''; stopTypingHeartbeat();
   stopChatPolling();
   realtimeChannels.forEach(c => sb.removeChannel(c));
   realtimeChannels = [];
@@ -2855,10 +2855,17 @@ function renderChat() {
       items.push({ key: 'msg:' + m.id, sig, m, isGroupStart, isGroupEnd });
     }
   }
+  // Typing row is a first-class keyed item (owned by the renderer like
+  // messages/empty state). It used to be appended directly outside the
+  // renderer, so a render-signature/row desync could leave it missing
+  // with every later render early-returning — indicator gone for good.
+  if (typingVisible && !query) items.push({ key: 'typing', sig: 'typing:' + typingUser, typing: true });
   const renderSig = query + '|' + currentUser.username + '|' +
-    (typingVisible && !query ? 'typing:' + typingUser : '') + '|' +
     items.map(it => it.key + '=' + it.sig).join('\u0002');
-  if (renderSig === chatLastRenderSig) { chatRenderStats.skipped++; return; }
+  const typingRowPresent = !!document.getElementById('typing-row');
+  if (renderSig === chatLastRenderSig && typingRowPresent === (typingVisible && !query)) {
+    chatRenderStats.skipped++; return;
+  }
   // Scroll state BEFORE touching the DOM: follow only if already near the
   // bottom, or a brand-new own message just landed at the end (sending).
   const wasNearBottom = (el.scrollHeight - el.scrollTop - el.clientHeight) < 140;
@@ -2870,9 +2877,7 @@ function renderChat() {
   for (const [key, node] of Array.from(chatDomNodes)) {
     if (!desiredKeys.has(key)) { node.el.remove(); chatDomNodes.delete(key); chatRenderStats.removed++; }
   }
-  const typingRow = document.getElementById('typing-row');
-  const nextCursor = (node) => { while (node && node.id === 'typing-row') node = node.nextSibling; return node; };
-  let cursor = nextCursor(el.firstChild);
+  let cursor = el.firstChild;
   for (const it of items) {
     let node = chatDomNodes.get(it.key);
     if (!node) {
@@ -2880,6 +2885,8 @@ function renderChat() {
       if (it.empty) {
         div.className = 'empty';
         div.innerHTML = '<div class="icon">💬</div><p>Start the conversation!</p>';
+      } else if (it.typing) {
+        fillTypingRow(div);
       } else if (it.dateLabel) {
         div.className = 'chat-date-divider';
         div.innerHTML = `<span>${it.dateLabel}</span>`;
@@ -2890,33 +2897,26 @@ function renderChat() {
       chatDomNodes.set(it.key, node);
       chatRenderStats.created++;
     } else if (node.sig !== it.sig) {
-      if (it.dateLabel) node.el.innerHTML = `<span>${it.dateLabel}</span>`;
+      if (it.typing) fillTypingRow(node.el);
+      else if (it.dateLabel) node.el.innerHTML = `<span>${it.dateLabel}</span>`;
       else if (it.m) fillChatMsgNode(node.el, it.m, it.isGroupStart, it.isGroupEnd, byId);
       node.sig = it.sig;
       chatRenderStats.updated++;
     }
     if (node.el === cursor) {
-      cursor = nextCursor(cursor.nextSibling);
+      cursor = cursor.nextSibling;
     } else {
       const wasInDom = !!node.el.parentNode;
-      el.insertBefore(node.el, cursor || typingRow || null);
+      el.insertBefore(node.el, cursor || null);
       if (wasInDom) chatRenderStats.moved++;
     }
   }
-  if (typingVisible && !query) {
-    const row = document.getElementById('typing-row');
-    if (!row) appendTypingBubble(el);
-    else if (el.lastChild !== row) el.appendChild(row);
-  } else {
-    const row = document.getElementById('typing-row');
-    if (row) row.remove();
-  }
-  // Final sweep: nothing may live in the list except desired items and the
-  // typing row (stray nodes caused the stuck empty state + huge gap).
+  // Final sweep: nothing may live in the list except desired items
+  // (stray nodes caused the stuck empty state + huge gap).
   const keepEls = new Set();
   desiredKeys.forEach(k => { const n = chatDomNodes.get(k); if (n) keepEls.add(n.el); });
   Array.from(el.children).forEach(child => {
-    if (child.id !== 'typing-row' && !keepEls.has(child)) child.remove();
+    if (!keepEls.has(child)) child.remove();
   });
   chatLastRenderSig = renderSig;
   chatPrevItemKeys = desiredKeys;
@@ -3043,16 +3043,39 @@ function shouldBroadcastTyping(now, lastSentAt, value, lastValue) {
   if (value === lastValue) return false;
   return (now - lastSentAt) >= TYPING_THROTTLE_MS;
 }
+let typingHeartbeatTimer = null;
+function sendTypingSignal() {
+  if (!typingChannel || !typingChannelReady || !currentUser) return false;
+  const input = document.getElementById('chat-input');
+  const value = input ? input.value : '';
+  if (!value.trim()) return false;
+  lastTypingSentAt = Date.now(); lastTypingValue = value;
+  Promise.resolve(typingChannel.send({ type: 'broadcast', event: 'typing', payload: { user: currentUser.username, ts: Date.now() } }))
+    .catch(() => {});
+  return true;
+}
+function stopTypingHeartbeat() {
+  clearInterval(typingHeartbeatTimer); typingHeartbeatTimer = null;
+}
 function onChatTyping(input) {
   try {
     const value = input ? input.value : '';
-    if (!value.trim()) { lastTypingValue = ''; lastTypingSentAt = 0; return; }
+    if (!value.trim()) { lastTypingValue = ''; lastTypingSentAt = 0; stopTypingHeartbeat(); return; }
+    // Heartbeat while composing: the first keystroke used to be the only
+    // signal in a fast burst, so pausing mid-message hid the indicator
+    // after 3s even though the other side was still writing.
+    if (!typingHeartbeatTimer) {
+      typingHeartbeatTimer = setInterval(() => {
+        try {
+          const el = document.getElementById('chat-input');
+          if (!el || !el.value.trim() || !currentUser) { stopTypingHeartbeat(); return; }
+          if (Date.now() - lastTypingSentAt >= TYPING_THROTTLE_MS - 100) sendTypingSignal();
+        } catch(e) {}
+      }, TYPING_THROTTLE_MS);
+    }
     const now = Date.now();
     if (!shouldBroadcastTyping(now, lastTypingSentAt, value, lastTypingValue)) return;
-    if (!typingChannel || !typingChannelReady || !currentUser) return;
-    lastTypingSentAt = now; lastTypingValue = value;
-    Promise.resolve(typingChannel.send({ type: 'broadcast', event: 'typing', payload: { user: currentUser.username, ts: Date.now() } }))
-      .catch(() => {});
+    sendTypingSignal();
   } catch(e) {}
 }
 function onTypingSignal(payload) {
@@ -3062,43 +3085,29 @@ function onTypingSignal(payload) {
   if (other && user !== other.username) return;
   showTypingIndicator(user);
 }
-function appendTypingBubble(el) {
-  const old = document.getElementById('typing-row');
-  if (old && old.dataset.user === String(typingUser || '')) {
-    if (el.lastChild !== old) el.appendChild(old); // reuse, don't rebuild
-    return;
-  }
-  if (old) old.remove();
-  const row = document.createElement('div');
+function fillTypingRow(row) {
   row.className = 'typing-row';
   row.id = 'typing-row';
   row.dataset.user = String(typingUser || '');
   row.innerHTML = `<div class="avatar" id="typing-avatar" style="width:30px;height:30px;font-size:12px;flex-shrink:0;">${typingUser ? esc(typingUser[0].toUpperCase()) : ''}</div>`
     + '<div class="typing-bubble" aria-label="Typing"><span class="typing-ind-dot"></span><span class="typing-ind-dot"></span><span class="typing-ind-dot"></span></div>';
-  el.appendChild(row);
-  if (typingUser) setAvatarEl(document.getElementById('typing-avatar'), typingUser);
+  if (typingUser) setAvatarEl(row.querySelector('.avatar'), typingUser);
 }
 function showTypingIndicator(user) {
-  const el = document.getElementById('chat-messages');
-  const wasVisible = typingVisible;
   typingVisible = true; typingUser = user;
   clearTimeout(typingHideTimer);
   typingHideTimer = setTimeout(hideTypingIndicator, TYPING_HIDE_MS);
-  if (!el) return;
-  const nearBottom = (el.scrollHeight - el.scrollTop - el.clientHeight) < 160;
-  appendTypingBubble(el);
-  // Zero messages: renderChat owns empty-state vs typing-row exclusivity.
-  if (!allChat.length) renderChat();
-  if (!wasVisible && nearBottom) forceChatScrollToBottom();
+  // Renderer owns the row now; it also scrolls once if near the bottom.
+  renderChat();
 }
 function hideTypingIndicator() {
-  const wasVisible = typingVisible;
   typingVisible = false; typingUser = null;
   clearTimeout(typingHideTimer); typingHideTimer = null;
   const row = document.getElementById('typing-row');
   if (row) row.remove();
-  // Typing stopped with zero messages: bring the empty state back.
-  if (wasVisible && !allChat.length) renderChat();
+  // Bring the empty state back at zero messages / update the render sig.
+  // (No-op at logout, where currentUser is already null and row is gone.)
+  renderChat();
 }
 
 // ---------- Online status (broadcast only, nothing stored) ----------
@@ -3305,7 +3314,7 @@ async function sendMessage() {
   const message = input.value.trim();
   if (!message || !currentUser) return;
   input.value = '';
-  lastTypingValue = ''; lastTypingSentAt = 0;
+  lastTypingValue = ''; lastTypingSentAt = 0; stopTypingHeartbeat();
   const replyToId = replyingTo ? replyingTo.id : null;
   cancelReply();
   // Optimistic: show the bubble instantly, save in the background. The
