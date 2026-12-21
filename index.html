@@ -589,7 +589,7 @@ body.chat-open .main-content{overflow:hidden;}
 .reply-preview{flex-shrink:0;}
 .reaction-bar{position:fixed;z-index:9996;display:none;gap:2px;background:#fff;border:1px solid #dbdbdb;border-radius:99px;padding:6px 10px;box-shadow:0 8px 30px rgba(0,0,0,.18);}
 [data-theme="dark"] .reaction-bar{background:#262626;border-color:#363636;}
-.reaction-bar.open{display:flex;flex-wrap:nowrap;justify-content:flex-start;max-width:92vw;overflow-x:auto;overflow-y:hidden;scrollbar-width:none;-webkit-overflow-scrolling:touch;animation:reactionPop .15s ease-out;}
+.reaction-bar.open{display:flex;flex-wrap:nowrap;justify-content:flex-start;width:202px;max-width:92vw;overflow-x:auto;overflow-y:hidden;scrollbar-width:none;-webkit-overflow-scrolling:touch;animation:reactionPop .15s ease-out;}
 .reaction-bar::-webkit-scrollbar{display:none;}
 .reaction-bar button{flex:0 0 auto;}
 @keyframes reactionPop{from{transform:scale(.8);opacity:0}to{transform:scale(1);opacity:1}}
@@ -2847,7 +2847,8 @@ function openReactionBar(msgId, anchorEl) {
   bar.classList.add('open');
   const bubble = anchorEl || document.querySelector(`#chat-msg-${msgId} .chat-bubble`);
   const r = bubble ? bubble.getBoundingClientRect() : { top: 200, left: 40, width: 200 };
-  const bw = 280;
+  const bw = 202;
+  bar.scrollLeft = 0;
   bar.style.top = Math.max(8, r.top - 58) + 'px';
   bar.style.left = Math.min(Math.max(8, r.left + r.width / 2 - bw / 2), window.innerWidth - bw - 8) + 'px';
 }
