@@ -604,6 +604,14 @@ body.chat-open .main-content{overflow:hidden;}
 .chat-input-row input:focus{border:none;outline:none;}
 .chat-attach-btn{width:36px;height:36px;border:none;background:transparent;font-size:19px;display:flex;align-items:center;justify-content:center;color:var(--text);}
 .chat-send-btn{border:none;background:none;color:#0095f6;font-weight:700;font-size:14px;cursor:pointer;padding:8px 10px;flex-shrink:0;}
+/* Typing indicator (broadcast only, nothing stored) */
+.typing-row{display:flex;align-items:flex-end;gap:8px;margin-top:10px;}
+.typing-bubble{background:#efefef;border-radius:22px;border-bottom-left-radius:22px;padding:12px 16px;display:flex;gap:5px;align-items:center;width:fit-content;}
+[data-theme="dark"] .typing-bubble{background:#262626;}
+.typing-ind-dot{width:7px;height:7px;border-radius:50%;background:#8e8e8e;animation:typingBounce 1.2s infinite ease-in-out;}
+.typing-ind-dot:nth-child(2){animation-delay:.15s;}
+.typing-ind-dot:nth-child(3){animation-delay:.3s;}
+@keyframes typingBounce{0%,60%,100%{transform:translateY(0);opacity:.45;}30%{transform:translateY(-4px);opacity:1;}}
 .reply-preview{flex-shrink:0;}
 .reaction-bar{position:fixed;z-index:9996;display:none;gap:2px;background:#fff;border:1px solid #dbdbdb;border-radius:99px;padding:6px 10px;box-shadow:0 8px 30px rgba(0,0,0,.18);}
 [data-theme="dark"] .reaction-bar{background:#262626;border-color:#363636;}
@@ -914,7 +922,7 @@ body.chat-open .chat-container{margin:0;}
             <div class="chat-input-row">
               <button class="chat-attach-btn" onclick="document.getElementById('chat-photo-input').click()" title="Send photo" aria-label="Send photo"><svg width="26" height="26" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="3" width="18" height="18" rx="5"/><circle cx="9" cy="9" r="2"/><path d="m21 15-4.35-4.35a2 2 0 0 0-2.83 0L6 18.5"/></svg></button>
               <input type="file" id="chat-photo-input" accept="image/*" style="display:none" onchange="sendPhotoMessage(this)"/>
-              <input type="text" id="chat-input" placeholder="Message..." onkeydown="if(event.key==='Enter')sendMessage()"/>
+              <input type="text" id="chat-input" placeholder="Message..." oninput="onChatTyping(this)" onkeydown="if(event.key==='Enter')sendMessage()"/>
               <button class="chat-send-btn" onclick="sendMessage()">Send</button>
             </div>
           </div>
@@ -1317,8 +1325,11 @@ function logout() {
   clearInactivityTimers(true);
   sessionStorage.removeItem('diary_user');
   currentUser = null;
+  hideTypingIndicator();
+  lastTypingSentAt = 0; lastTypingValue = '';
   realtimeChannels.forEach(c => sb.removeChannel(c));
   realtimeChannels = [];
+  typingChannel = null; typingChannelReady = false;
   noteUnsaved = {};
   noteOriginalContent = {};
   document.getElementById('app').style.display = 'none';
@@ -1618,6 +1629,7 @@ function setupRealtime() {
 
   const chatCh = sb.channel('chat-rt')
     .on('postgres_changes', { event: 'INSERT', schema: 'public', table: 'chat_messages' }, async () => {
+      hideTypingIndicator();
       await loadChat();
     })
     .on('postgres_changes', { event: 'UPDATE', schema: 'public', table: 'chat_messages' }, async () => {
@@ -1629,6 +1641,20 @@ function setupRealtime() {
     })
     .subscribe();
   realtimeChannels.push(chatCh);
+
+  // Typing indicator: Realtime BROADCAST only — signals fly phone-to-phone,
+  // nothing is written to the database, zero storage. Guarded so a realtime
+  // problem can never break chat.
+  try {
+    if (!typingChannel) {
+      typingChannel = sb.channel('typing-rt', { config: { broadcast: { self: false } } })
+        .on('broadcast', { event: 'typing' }, ({ payload }) => {
+          try { onTypingSignal(payload); } catch(e) {}
+        })
+        .subscribe((status) => { typingChannelReady = (status === 'SUBSCRIBED'); });
+      realtimeChannels.push(typingChannel);
+    }
+  } catch (e) { typingChannel = null; typingChannelReady = false; }
 
   const remCh = sb.channel('reminders-rt').on('postgres_changes', { event: '*', schema: 'public', table: 'reminders' }, async () => {
     await loadReminders();
@@ -2234,7 +2260,11 @@ async function renderChat() {
   if (!el) return;
   const query = (document.getElementById('chat-search')?.value || '').toLowerCase();
   const msgs = query ? allChat.filter(m => m.message?.toLowerCase().includes(query) || m.author?.toLowerCase().includes(query)) : allChat;
-  if (!msgs.length) { el.innerHTML = '<div class="empty"><div class="icon">💬</div><p>Start the conversation!</p></div>'; return; }
+  if (!msgs.length) {
+    el.innerHTML = '<div class="empty"><div class="icon">💬</div><p>Start the conversation!</p></div>';
+    if (typingVisible && !query) { el.innerHTML = ''; appendTypingBubble(el); }
+    return;
+  }
   // Capture scroll state BEFORE rebuilding the list, so a re-render (e.g. a
   // realtime arrival) only follows the conversation if the user is already
   // near the bottom — or the newest message is their own. Otherwise their
@@ -2289,6 +2319,7 @@ async function renderChat() {
     el.appendChild(div);
     setAvatarEl(document.getElementById(`chat-avatar-${m.id}`), m.author);
   }
+  if (typingVisible && !query) appendTypingBubble(el);
   // Only auto-scroll if not in search mode: follow the conversation when the
   // user was near the bottom or the newest message is their own; otherwise
   // restore their previous reading position.
@@ -2406,11 +2437,70 @@ function deleteSelectedMessages() {
   });
 }
 
+// ---------- Typing indicator (broadcast only, nothing stored) ----------
+let typingChannel = null, typingChannelReady = false;
+let lastTypingSentAt = 0, lastTypingValue = '';
+let typingVisible = false, typingUser = null, typingHideTimer = null;
+const TYPING_THROTTLE_MS = 2000, TYPING_HIDE_MS = 3000;
+function shouldBroadcastTyping(now, lastSentAt, value, lastValue) {
+  if (!value || !value.trim()) return false;
+  if (value === lastValue) return false;
+  return (now - lastSentAt) >= TYPING_THROTTLE_MS;
+}
+function onChatTyping(input) {
+  try {
+    const value = input ? input.value : '';
+    if (!value.trim()) { lastTypingValue = ''; lastTypingSentAt = 0; return; }
+    const now = Date.now();
+    if (!shouldBroadcastTyping(now, lastTypingSentAt, value, lastTypingValue)) return;
+    if (!typingChannel || !typingChannelReady || !currentUser) return;
+    lastTypingSentAt = now; lastTypingValue = value;
+    Promise.resolve(typingChannel.send({ type: 'broadcast', event: 'typing', payload: { user: currentUser.username } }))
+      .catch(() => {});
+  } catch(e) {}
+}
+function onTypingSignal(payload) {
+  const user = payload && payload.user;
+  if (!user || !currentUser || user === currentUser.username) return;
+  const other = (typeof otherDiaryUser === 'function') ? otherDiaryUser() : null;
+  if (other && user !== other.username) return;
+  showTypingIndicator(user);
+}
+function appendTypingBubble(el) {
+  const old = document.getElementById('typing-row');
+  if (old) old.remove();
+  const row = document.createElement('div');
+  row.className = 'typing-row';
+  row.id = 'typing-row';
+  row.innerHTML = `<div class="avatar" id="typing-avatar" style="width:30px;height:30px;font-size:12px;flex-shrink:0;">${typingUser ? esc(typingUser[0].toUpperCase()) : ''}</div>`
+    + '<div class="typing-bubble" aria-label="Typing"><span class="typing-ind-dot"></span><span class="typing-ind-dot"></span><span class="typing-ind-dot"></span></div>';
+  el.appendChild(row);
+  if (typingUser) setAvatarEl(document.getElementById('typing-avatar'), typingUser);
+}
+function showTypingIndicator(user) {
+  const el = document.getElementById('chat-messages');
+  const wasVisible = typingVisible;
+  typingVisible = true; typingUser = user;
+  clearTimeout(typingHideTimer);
+  typingHideTimer = setTimeout(hideTypingIndicator, TYPING_HIDE_MS);
+  if (!el) return;
+  const nearBottom = (el.scrollHeight - el.scrollTop - el.clientHeight) < 160;
+  appendTypingBubble(el);
+  if (!wasVisible && nearBottom) forceChatScrollToBottom();
+}
+function hideTypingIndicator() {
+  typingVisible = false; typingUser = null;
+  clearTimeout(typingHideTimer); typingHideTimer = null;
+  const row = document.getElementById('typing-row');
+  if (row) row.remove();
+}
+
 async function sendMessage() {
   const input = document.getElementById('chat-input');
   const message = input.value.trim();
   if (!message) return;
   input.value = '';
+  lastTypingValue = ''; lastTypingSentAt = 0;
   const row = { author: currentUser.username, message, created_at: new Date().toISOString() };
   if (replyingTo) row.reply_to = replyingTo.id;
   let { data, error } = await sb.from('chat_messages').insert(row).select().maybeSingle();
