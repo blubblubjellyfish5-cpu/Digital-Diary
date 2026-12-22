@@ -1225,7 +1225,7 @@ const sb = createClient(SUPABASE_URL, SUPABASE_ANON_KEY);
 // New logins store the epoch and persist/multi-device normally after that.
 // For a future one-time clear of all logins, just bump this string.
 const SESSION_EPOCH = '2026-12-21-clear-v1';
-const BUILD_VERSION = '2026-12-22-1619';
+const BUILD_VERSION = '2026-12-22-1753';
 // Pure decision, unit-tested: only a session carrying the current epoch
 // may auto-login; missing/mismatched epoch (old login) is cleared.
 function sessionEpochValid(savedUser, epoch) {
@@ -3180,9 +3180,17 @@ function sendOnlineSignal() {
     return true;
   } catch(e) { return false; }
 }
+function seedOnlineLastSignalFromStored() {
+  // On login, before any fresh signal arrives, fall back to the stored
+  // last-seen time for the other user so the header/dashboard are right.
+  if (onlineLastSignalAt || !currentUser) return;
+  const other = (typeof otherDiaryUser === 'function') ? otherDiaryUser() : null;
+  if (other) onlineLastSignalAt = storedLastSeenAt(other.username) || 0;
+}
 function startOnlineHeartbeat() {
   stopOnlineHeartbeat();
   if (!currentUser) return;
+  seedOnlineLastSignalFromStored();
   if (!onlineStatusSince) {
     onlineStatusSince = Date.now();
     clearTimeout(onlineHideTimer);
@@ -3219,11 +3227,19 @@ function onOnlineSignal(payload) {
 function updateOnlineStatusUI() {
   const el = document.getElementById('ig-chat-sub');
   if (!el) { try { renderLastActive(); } catch(e) {} return; }
-  const state = onlineDisplayState(Date.now(), onlineLastSignalAt, onlineStatusSince, !!currentUser);
+  seedOnlineLastSignalFromStored();
+  if (currentUser) ensureLastSeenTick(); // header 'Last seen ...' refreshes each minute
+  const now = Date.now();
+  const other = (typeof otherDiaryUser === 'function') ? otherDiaryUser() : null;
+  const lastSeenAt = Math.max(onlineLastSignalAt || 0,
+    other ? storedLastSeenAt(other.username) : 0);
+  const state = onlineDisplayState(now, onlineLastSignalAt, onlineStatusSince, !!currentUser);
   el.classList.toggle('is-online', state === 'online');
-  el.classList.toggle('is-offline', state === 'offline');
+  el.classList.toggle('is-offline', state !== 'online' && !!currentUser && !!(lastSeenAt || state === 'offline'));
   if (state === 'online') {
     el.innerHTML = '<span class="online-dot-sm"></span><span>Online</span>';
+  } else if (currentUser && lastSeenAt) {
+    el.innerHTML = '<span class="offline-dot-sm"></span><span>' + formatLastSeen(now, lastSeenAt) + '</span>';
   } else if (state === 'offline') {
     el.innerHTML = '<span class="offline-dot-sm"></span><span>Offline</span>';
   } else {
