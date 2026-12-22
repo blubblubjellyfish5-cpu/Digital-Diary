@@ -558,13 +558,8 @@ select.form-input:focus{border-color:var(--accent4);outline:none;}
 #call-overlay.video-live .call-status,#call-overlay.video-live .call-timer{text-shadow:0 1px 10px rgba(0,0,0,.85);}
 #call-overlay.video-live .call-actions{text-shadow:0 1px 8px rgba(0,0,0,.8);}
 .ig-call-btn.ig-video-btn{margin-left:2px;}
-.call-actions.ringing{gap:76px;}
-@media (max-width:560px){.call-actions{gap:8px;}.call-actions.ringing{gap:60px;}.call-round{width:52px;height:52px;}#call-self-video{width:88px;}}
+@media (max-width:560px){.call-actions{gap:8px;}.call-round{width:52px;height:52px;}#call-self-video{width:88px;}}
 .call-round:disabled{opacity:.45;cursor:default;}
-.call-mic-volume{display:none;align-items:center;gap:10px;margin-top:18px;padding:10px 14px;border-radius:99px;background:rgba(20,20,20,.55);color:#fff;font-size:12px;font-weight:600;backdrop-filter:blur(10px);}
-.call-mic-volume.show{display:flex;}
-.call-mic-volume input{width:min(180px,42vw);accent-color:#fff;cursor:pointer;}
-.call-mic-volume output{min-width:38px;text-align:right;font-variant-numeric:tabular-nums;}
 #photo-viewer{display:none;position:fixed;inset:0;z-index:9997;background:rgba(0,0,0,.92);align-items:center;justify-content:center;padding:18px;}
 #photo-viewer.active{display:flex;}
 #photo-viewer img{max-width:100%;max-height:100%;border-radius:12px;}
@@ -1232,7 +1227,7 @@ const sb = createClient(SUPABASE_URL, SUPABASE_ANON_KEY);
 // New logins store the epoch and persist/multi-device normally after that.
 // For a future one-time clear of all logins, just bump this string.
 const SESSION_EPOCH = '2026-12-21-clear-v1';
-const BUILD_VERSION = '2026-12-22-1204';
+const BUILD_VERSION = '2026-12-22-1223';
 // Pure decision, unit-tested: only a session carrying the current epoch
 // may auto-login; missing/mismatched epoch (old login) is cleared.
 function sessionEpochValid(savedUser, epoch) {
@@ -3332,20 +3327,6 @@ function sendPushToLeaf(type) {
     if (p && p.catch) p.catch(() => {});
   } catch(e) {}
 }
-function bridgeCallScreen(active) {
-  // Keep-screen-on only. Audio routing is intentionally left to Android /
-  // the browser: Bluetooth earbuds when connected, otherwise normal speaker.
-  try {
-    const b = androidBridge();
-    if (b && typeof b.setCallActive === 'function') b.setCallActive(!!active);
-  } catch(e) {}
-}
-function bridgeStopVibration() {
-  try {
-    const b = androidBridge();
-    if (b && typeof b.stopVibration === 'function') b.stopVibration();
-  } catch(e) {}
-}
 async function sendMessage() {
   const input = document.getElementById('chat-input');
   const message = input.value.trim();
@@ -4300,6 +4281,7 @@ async function removeChatWallpaper() {
 }
 
 // ---------- Voice + video call (PeerJS / WebRTC, no PIN: identity from login) ----------
+let callSetupForUser = null; // integration: logout cleanup resets this
 let diaryPeer = null, diaryPeerReady = false, myPeerId = null, otherPeerId = null;
 let callPresenceTimer = null, callPresencePath = null, callPresenceListenersOn = false;
 let callPeerBase = null, callPeerUserHash = null, callPresenceLastAt = 0;
@@ -4313,14 +4295,7 @@ let callType = 'voice'; // voice | video
 let callCameraOn = true; // my camera (video calls only)
 let callRemoteCameraOn = true; // other side camera, via signal + track events
 let callFacingMode = 'user'; // user (front) | environment (back); front every new call
-let callRemoteFacingMode = 'user'; // other side's camera, via facing signal/metadata
 let callFlipBusy = false;
-let callAcceptBusy = false;
-let callFacingTimer = null; // periodic facing resend during video calls
-let callRawStream = null; // device mic + camera before mic-strength gain
-let callAudioContext = null;
-let callMicGainNode = null;
-let callMicVolume = 70; // percent; loaded from this device below
 async function shaHex(text) {
   const buf = await crypto.subtle.digest('SHA-256', new TextEncoder().encode(text));
   return Array.from(new Uint8Array(buf)).map(b => b.toString(16).padStart(2, '0')).join('');
@@ -4423,11 +4398,8 @@ function createDiaryPeer(retriesLeft) {
   });
   diaryPeer.on('disconnected', () => { try { diaryPeer.reconnect(); } catch(e) {} });
 }
-let callSetupForUser = null;
 async function setupDiaryCall() {
   updateIgChatHeader();
-  if (diaryPeer && callSetupForUser === (currentUser && currentUser.username)) return;
-  callSetupForUser = currentUser && currentUser.username;
   const other = otherDiaryUser();
   if (!other || typeof Peer === 'undefined') return;
   const pair = [currentUser.username, other.username].sort().join('|');
@@ -4437,10 +4409,6 @@ async function setupDiaryCall() {
   createDiaryPeer(2);
 }
 function wireDataConn(conn) {
-  conn.on('open', () => {
-    if (callType === 'video' && (callState === 'calling' || callState === 'connected'))
-      try { conn.send({ type: 'facing', facing: callFacingMode }); } catch(e) {}
-  });
   conn.on('data', msg => {
     if (!msg || !msg.type) return;
     if (msg.type === 'mute') {
@@ -4453,14 +4421,7 @@ function wireDataConn(conn) {
       document.getElementById('call-remote-muted').style.display = msg.muted ? 'inline-flex' : 'none';
     } else if (msg.type === 'camera') {
       callRemoteCameraOn = !!msg.on;
-      if (msg.facing === 'user' || msg.facing === 'environment') callRemoteFacingMode = msg.facing;
       updateCallVideoUI();
-    } else if (msg.type === 'facing') {
-      // Front camera mirrored, back camera normal (text must read correctly).
-      if (msg.facing === 'user' || msg.facing === 'environment') {
-        callRemoteFacingMode = msg.facing;
-        updateCallVideoUI();
-      }
     } else if (msg.type === 'declined') {
       showCallEndStatus('Call declined');
     } else if (msg.type === 'ended') {
@@ -4470,14 +4431,7 @@ function wireDataConn(conn) {
 }
 function sendCallSignal(type, extra) {
   const payload = Object.assign({ type }, extra || {});
-  try {
-    if (dataConn && dataConn.open) { dataConn.send(payload); return; }
-    const pcState = dataConn && dataConn.peerConnection && dataConn.peerConnection.connectionState;
-    if (dataConn && !dataConn.open && pcState !== 'closed' && pcState !== 'failed' && pcState !== 'disconnected') {
-      dataConn.on('open', () => { try { dataConn.send(payload); } catch(e) {} }); return;
-    }
-    if (dataConn) { try { dataConn.close(); } catch(e) {} dataConn = null; }
-  } catch(e) { dataConn = null; }
+  if (dataConn && dataConn.open) { dataConn.send(payload); return; }
   if (diaryPeer && otherPeerId) {
     const conn = diaryPeer.connect(otherPeerId);
     dataConn = conn; wireDataConn(conn);
@@ -4486,20 +4440,6 @@ function sendCallSignal(type, extra) {
 }
 function nextCallFacingMode(mode) { return mode === 'environment' ? 'user' : 'environment'; }
 function callSelfMirrorTransform(mode) { return mode === 'environment' ? 'none' : 'scaleX(-1)'; }
-function callRemoteMirrorTransform(mode) { return mode === 'environment' ? 'none' : 'scaleX(-1)'; }
-function sendCallFacing() { sendCallSignal('facing', { facing: callFacingMode }); }
-function startCallFacingResend() {
-  stopCallFacingResend();
-  // Redundant facing every 3s: if one signal is lost (data channel not yet
-  // open at flip time), receiver corrects mirror within seconds.
-  callFacingTimer = setInterval(() => {
-    if (callType === 'video' && callState === 'connected') sendCallFacing();
-  }, 3000);
-}
-function stopCallFacingResend() {
-  if (callFacingTimer) clearInterval(callFacingTimer);
-  callFacingTimer = null;
-}
 function callVideoConstraints(facing, exact) {
   return {
     facingMode: exact ? { exact: facing } : facing,
@@ -4516,112 +4456,13 @@ async function acquireCallCameraTrack(facing, exact) {
   if (!track) throw new Error('No camera track');
   return track;
 }
-function clampMicVolume(value) {
-  const n = Number(value);
-  return isFinite(n) ? Math.max(0, Math.min(100, Math.round(n))) : 70;
-}
-function micGainForVolume(value) { return clampMicVolume(value) / 100; }
-function loadCallMicVolume() {
-  try { callMicVolume = clampMicVolume(localStorage.getItem('diary-mic-strength') ?? 70); }
-  catch(e) { callMicVolume = 70; }
-  return callMicVolume;
-}
-function updateCallMicVolumeUI() {
-  loadCallMicVolume();
-  const slider = document.getElementById('call-mic-volume-slider');
-  const output = document.getElementById('call-mic-volume-value');
-  if (slider) slider.value = String(callMicVolume);
-  if (output) output.textContent = callMicVolume + '%';
-}
-function setCallMicVolume(value) {
-  callMicVolume = clampMicVolume(value);
-  try { localStorage.setItem('diary-mic-strength', String(callMicVolume)); } catch(e) {}
-  const output = document.getElementById('call-mic-volume-value');
-  if (output) output.textContent = callMicVolume + '%';
-  if (callMicGainNode && callAudioContext) {
-    const gain = micGainForVolume(callMicVolume);
-    try {
-      callMicGainNode.gain.setTargetAtTime(gain, callAudioContext.currentTime, 0.03);
-    } catch(e) { callMicGainNode.gain.value = gain; }
-  }
-}
-function chooseBuiltInMicDevice(devices) {
-  const mics = (devices || []).filter(d => d && d.kind === 'audioinput' && d.deviceId);
-  if (!mics.length) return null;
-  const score = (d) => {
-    const label = String(d.label || '').toLowerCase();
-    let n = 0;
-    if (/built[ -]?in|internal|phone|tablet|handset|microphone array/.test(label)) n += 100;
-    if (/^default\b|default -/.test(label)) n += 35;
-    if (/communications/.test(label)) n -= 20;
-    if (/bluetooth|headset|headphone|earbud|airpod|buds|wireless|usb|wired|external/.test(label)) n -= 100;
-    return n;
-  };
-  const ranked = mics.map(d => ({ d, score: score(d) })).sort((a, b) => b.score - a.score);
-  return ranked[0].score > 0 ? ranked[0].d : null;
-}
-function callAudioConstraints(deviceId) {
-  const audio = {
-    echoCancellation: true,
-    noiseSuppression: true,
-    // Off so the Mic strength slider is predictable instead of fighting AGC.
-    autoGainControl: false
-  };
-  if (deviceId) audio.deviceId = { exact: deviceId };
-  return audio;
-}
-async function acquireCallMedia(video) {
-  const constraints = (deviceId) => ({
-    audio: callAudioConstraints(deviceId),
-    video: video ? callVideoConstraints(callFacingMode, false) : false
-  });
-  let stream = await navigator.mediaDevices.getUserMedia(constraints(null));
-  try {
-    // Labels are available after permission. If the browser picked a
-    // Bluetooth/headset mic and a built-in mic is identifiable, switch to
-    // the phone/tablet mic while leaving audio output routing untouched.
-    const devices = await navigator.mediaDevices.enumerateDevices();
-    const builtIn = chooseBuiltInMicDevice(devices);
-    const currentId = stream.getAudioTracks()[0]?.getSettings?.().deviceId;
-    if (builtIn && builtIn.deviceId !== currentId) {
-      const replacement = await navigator.mediaDevices.getUserMedia(constraints(builtIn.deviceId));
-      stream.getTracks().forEach(t => { try { t.stop(); } catch(e) {} });
-      stream = replacement;
-    }
-  } catch(e) { /* keep the working default stream */ }
-  return stream;
-}
-function applyCallMicGain(rawStream) {
-  loadCallMicVolume();
-  try {
-    const AudioCtx = window.AudioContext || window.webkitAudioContext;
-    if (!AudioCtx || !rawStream.getAudioTracks().length) return rawStream;
-    callAudioContext = new AudioCtx();
-    const source = callAudioContext.createMediaStreamSource(rawStream);
-    callMicGainNode = callAudioContext.createGain();
-    callMicGainNode.gain.value = micGainForVolume(callMicVolume);
-    const destination = callAudioContext.createMediaStreamDestination();
-    source.connect(callMicGainNode);
-    callMicGainNode.connect(destination);
-    if (callAudioContext.resume) callAudioContext.resume().catch(() => {});
-    const processed = new MediaStream([
-      ...destination.stream.getAudioTracks(),
-      ...rawStream.getVideoTracks()
-    ]);
-    processed.getAudioTracks().forEach(t => { t.enabled = !callMuted; });
-    return processed;
-  } catch(e) {
-    callAudioContext = null;
-    callMicGainNode = null;
-    return rawStream; // unsupported WebAudio must never block a call
-  }
-}
 async function getCallMedia(video) {
   stopCallMic(); // fresh tracks every call; nothing left running from before
-  callRawStream = await acquireCallMedia(video);
-  callStream = applyCallMicGain(callRawStream);
+  callStream = await navigator.mediaDevices.getUserMedia({
+    audio: { echoCancellation: true, noiseSuppression: true, autoGainControl: true },
+    video: video ? callVideoConstraints(callFacingMode, false) : false
+  });
   callCameraOn = !!video;
-  updateCallMicVolumeUI();
   updateCallVideoUI();
   return callStream;
 }
@@ -4631,17 +4472,10 @@ function callPermissionMessage(video) {
     : 'Microphone access is needed for calls';
 }
 function stopCallMic() {
-  // Fully release raw + processed mic/camera and close WebAudio so the
-  // browser/OS ends the "call in progress" state.
-  [callStream, callRawStream].forEach(stream => {
-    if (stream) stream.getTracks().forEach(t => { try { t.stop(); } catch(e) {} });
-  });
-  callStream = null;
-  callRawStream = null;
-  callMicGainNode = null;
-  if (callAudioContext) {
-    try { callAudioContext.close(); } catch(e) {}
-    callAudioContext = null;
+  // Fully release mic + camera so the browser/OS ends the "call in progress" state.
+  if (callStream) {
+    callStream.getTracks().forEach(t => { try { t.stop(); } catch(e) {} });
+    callStream = null;
   }
 }
 // Incoming-audio mute (deafen): plain element playback, muted + volume 0
@@ -4756,7 +4590,6 @@ function updateCallVideoUI() {
     remote.srcObject = callRemoteStream;
     const r = remote.play(); if (r && r.catch) r.catch(() => {});
   }
-  remote.style.transform = callRemoteMirrorTransform(callRemoteFacingMode);
   remote.classList.toggle('show', showRemote);
   overlay.classList.toggle('video-live', showRemote);
   const selfTrack = callStream && callStream.getVideoTracks()
@@ -4807,7 +4640,7 @@ async function toggleCallCamera() {
       return;
     }
   }
-  sendCallSignal('camera', { on: callCameraOn, facing: callFacingMode });
+  sendCallSignal('camera', { on: callCameraOn });
   updateCallVideoUI();
 }
 async function flipCallCamera() {
@@ -4818,7 +4651,6 @@ async function flipCallCamera() {
   const target = nextCallFacingMode(callFacingMode);
   if (!callCameraOn) { // remember the choice; camera-on will use it
     callFacingMode = target;
-    sendCallFacing();
     updateCallVideoUI();
     return;
   }
@@ -4850,7 +4682,7 @@ async function flipCallCamera() {
           if (!callGone()) {
             callCameraOn = false;
             if (sender) { try { await sender.replaceTrack(null); } catch(err) {} }
-            sendCallSignal('camera', { on: false, facing: callFacingMode });
+            sendCallSignal('camera', { on: false });
           }
         }
         if (!callGone()) toast('Camera could not be switched', 'error');
@@ -4865,7 +4697,6 @@ async function flipCallCamera() {
       if (t !== newTrack) { try { t.stop(); } catch(e) {} callStream.removeTrack(t); }
     });
     callFacingMode = target;
-    sendCallFacing(); // receiver un-mirrors back camera / mirrors front
     const self = document.getElementById('call-self-video');
     if (self) self.srcObject = null; // force self-view onto the new track
   } finally {
@@ -4883,15 +4714,11 @@ function showCallOverlay(status) {
   updateCallVideoUI();
 }
 function setCallButtons(mode) { // ringing | calling | connected | not-here | ending
-  document.querySelector('.call-actions')?.classList.toggle('ringing', mode === 'ringing');
   document.getElementById('call-accept-wrap').style.display = mode === 'ringing' ? 'block' : 'none';
   document.getElementById('call-mute-wrap').style.display =
     (mode === 'calling' || mode === 'connected') ? 'block' : 'none';
   document.getElementById('call-sound-wrap').style.display =
     (mode === 'calling' || mode === 'connected') ? 'block' : 'none';
-  document.getElementById('call-mic-volume').classList.toggle('show',
-    mode === 'calling' || mode === 'connected');
-  updateCallMicVolumeUI();
   document.getElementById('call-camera-wrap').style.display =
     (callType === 'video' && (mode === 'calling' || mode === 'connected')) ? 'block' : 'none';
   document.getElementById('call-flip-wrap').style.display =
@@ -4911,8 +4738,6 @@ function setCallStatus(text) {
 function showCallNotHere() {
   if (callState === 'idle' || callState === 'ending') return;
   callState = 'not-here';
-  bridgeCallScreen(false);
-  sendPushToLeaf('call_end');
   stopCallVibrate();
   stopCallTimer();
   stopCallMic();
@@ -4922,11 +4747,8 @@ function showCallNotHere() {
 // Declined / ended / failed: show the result on the call screen briefly,
 // then close. No popup.
 function showCallEndStatus(text) {
-  stopCallFacingResend();
   if (callState === 'idle' || callState === 'ending') return;
   callState = 'ending'; // set before closing so close handlers stay quiet
-  sendPushToLeaf('call_end');
-  bridgeStopVibration();
   stopCallVibrate();
   stopCallTimer();
   try { if (incomingMediaCall) incomingMediaCall.close(); } catch(e) {}
@@ -4943,7 +4765,6 @@ async function startDiaryCall(type) {
   if (callState !== 'idle') return;
   callType = type === 'video' ? 'video' : 'voice';
   callFacingMode = 'user';
-  callRemoteFacingMode = 'user';
   callCameraOn = callType === 'video';
   callRemoteCameraOn = true;
   callState = 'calling';
@@ -4956,8 +4777,6 @@ async function startDiaryCall(type) {
     return;
   }
   if (callState !== 'calling') { stopCallMic(); return; } // ended while mic prompt was open
-  bridgeCallScreen(true); // keep screen on; system routes audio
-  sendPushToLeaf('call'); // Sleep -> Leaf app vibrates even if diary closed
   if (!diaryPeerReady) {
     setupDiaryCall();
     const deadline = Date.now() + 6000;
@@ -4976,8 +4795,8 @@ async function startDiaryCall(type) {
   }
   otherPeerId = presence.peerId;
   setCallStatus('Waiting to receive\u2026');
-  sendCallSignal('ringing', { callType, facing: callFacingMode });
-  mediaCall = diaryPeer.call(otherPeerId, callStream, { metadata: { callType, facing: callFacingMode } });
+  sendCallSignal('ringing', { callType });
+  mediaCall = diaryPeer.call(otherPeerId, callStream, { metadata: { callType } });
   if (!mediaCall) { showCallEndStatus('Call could not connect'); return; }
   wireMediaCall(mediaCall);
 }
@@ -4987,8 +4806,6 @@ function onIncomingCall(call) {
   if (call.peer) otherPeerId = call.peer;
   callType = (call.metadata && call.metadata.callType === 'video') ? 'video' : 'voice';
   callFacingMode = 'user';
-  callRemoteFacingMode = (call.metadata && call.metadata.facing === 'environment')
-    ? 'environment' : 'user';
   callCameraOn = callType === 'video';
   callRemoteCameraOn = true;
   callState = 'ringing';
@@ -5001,32 +4818,25 @@ function onIncomingCall(call) {
   call.on('close', () => { if (callState === 'ringing') showCallEndStatus('Call ended'); });
 }
 async function acceptDiaryCall() {
-  if (!incomingMediaCall || callAcceptBusy) return;
-  callAcceptBusy = true;
+  if (!incomingMediaCall) return;
   try { await getCallMedia(callType === 'video'); } catch(e) {
-    callAcceptBusy = false;
     const msg = callPermissionMessage(callType === 'video');
     sendCallSignal('declined');
     resetCallUI('idle');
     toast(msg, 'error');
     return;
   }
-  callAcceptBusy = false;
-  if (!incomingMediaCall || callState !== 'ringing') { stopCallMic(); return; } // caller hung up during prompt
+  if (!incomingMediaCall) { stopCallMic(); return; } // caller hung up during prompt
   stopCallVibrate();
-  bridgeStopVibration();
-  bridgeCallScreen(true); // keep screen on; system routes audio
   mediaCall = incomingMediaCall;
   incomingMediaCall = null;
   mediaCall.answer(callStream);
   wireMediaCall(mediaCall);
-  if (callType === 'video') sendCallFacing();
   setCallStatus('Connecting\u2026');
   setCallButtons('calling');
 }
 function wireMediaCall(call) {
   call.on('stream', stream => {
-    if (mediaCall !== call || (callState !== 'calling' && callState !== 'connected')) return;
     callRemoteStream = stream;
     const audio = document.getElementById('call-remote-audio');
     audio.srcObject = stream;
@@ -5042,28 +4852,21 @@ function wireMediaCall(call) {
     updateCallVideoUI();
     startCallTimer();
     sendCallSignal('mute', { muted: callMuted });
-    if (callType === 'video') {
-      sendCallSignal('camera', { on: callCameraOn, facing: callFacingMode });
-      sendCallFacing();
-      startCallFacingResend();
-    }
+    if (callType === 'video') sendCallSignal('camera', { on: callCameraOn });
   });
   call.on('close', () => {
     if (callState === 'connected' || callState === 'calling') showCallEndStatus('Call ended');
   });
-  call.on('error', () => { if (mediaCall === call) showCallEndStatus('Call could not connect'); });
+  call.on('error', () => { showCallEndStatus('Call could not connect'); });
 }
 function toggleCallMute() {
   if (!callStream) return;
   callMuted = !callMuted;
   callStream.getAudioTracks().forEach(t => { t.enabled = !callMuted; });
-  if (callRawStream) callRawStream.getAudioTracks().forEach(t => { t.enabled = !callMuted; });
   updateCallMuteUI();
   sendCallSignal('mute', { muted: callMuted });
 }
 function endDiaryCall(notify) {
-  sendPushToLeaf('call_end');
-  bridgeStopVibration();
   if (callState === 'ringing' && notify) sendCallSignal('declined');
   else if (notify && (callState === 'calling' || callState === 'connected')) sendCallSignal('ended');
   resetCallUI('idle');
@@ -5097,9 +4900,6 @@ function stopCallVibrate() {
   if (navigator.vibrate) navigator.vibrate(0);
 }
 function resetCallUI(state) {
-  sendPushToLeaf('call_end');
-  bridgeCallScreen(false);
-  stopCallFacingResend();
   stopCallVibrate();
   stopCallTimer();
   if (callEndTimer) { clearTimeout(callEndTimer); callEndTimer = null; }
@@ -5111,9 +4911,7 @@ function resetCallUI(state) {
   callAudioOff = false; // next call starts with sound on
   callType = 'voice';
   callFacingMode = 'user';
-  callRemoteFacingMode = 'user';
   callFlipBusy = false;
-  callAcceptBusy = false;
   callCameraOn = true;
   callRemoteCameraOn = true;
   stopCallMic(); // mic + camera tracks fully stopped
@@ -5168,11 +4966,6 @@ function closeSidebarDrawer(){ hideSidebar(); }
   <div class="call-mute-note" id="call-audio-off"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M11 5 6 9H3v6h3l5 4z"/><line x1="16" y1="9" x2="22" y2="15"/><line x1="22" y1="9" x2="16" y2="15"/></svg><span>Audio off</span></div>
   <div class="call-status" id="call-status"></div>
   <div class="call-timer" id="call-timer"></div>
-  <div class="call-mic-volume" id="call-mic-volume">
-    <label for="call-mic-volume-slider">Mic strength</label>
-    <input id="call-mic-volume-slider" type="range" min="0" max="100" step="1" value="70" oninput="setCallMicVolume(this.value)" aria-label="Mic strength"/>
-    <output id="call-mic-volume-value">70%</output>
-  </div>
   <div class="call-actions">
     <div id="call-mute-wrap" style="display:none"><button class="call-round call-mute" id="call-mute-btn" onclick="toggleCallMute()" aria-label="Mute"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><rect x="9" y="2" width="6" height="12" rx="3"/><path d="M5 10a7 7 0 0 0 14 0"/><path d="M12 19v3"/></svg></button><div class="call-action-label" id="call-mute-label">Mute</div></div>
     <div id="call-camera-wrap" style="display:none"><button class="call-round call-camera" id="call-camera-btn" onclick="toggleCallCamera()" aria-label="Turn camera off"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><rect x="2.5" y="6" width="13" height="12" rx="3"/><path d="m15.5 10.5 6-3.5v10l-6-3.5"/></svg></button><div class="call-action-label" id="call-camera-label">Camera</div></div>
