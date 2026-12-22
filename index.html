@@ -1227,7 +1227,7 @@ const sb = createClient(SUPABASE_URL, SUPABASE_ANON_KEY);
 // New logins store the epoch and persist/multi-device normally after that.
 // For a future one-time clear of all logins, just bump this string.
 const SESSION_EPOCH = '2026-12-21-clear-v1';
-const BUILD_VERSION = '2026-12-22-1241';
+const BUILD_VERSION = '2026-12-22-1249';
 // Pure decision, unit-tested: only a session carrying the current epoch
 // may auto-login; missing/mismatched epoch (old login) is cleared.
 function sessionEpochValid(savedUser, epoch) {
@@ -4443,8 +4443,8 @@ function callSelfMirrorTransform(mode) { return mode === 'environment' ? 'none' 
 function callVideoConstraints(facing, exact) {
   return {
     facingMode: exact ? { exact: facing } : facing,
-    width: { ideal: 1280, max: 1280 },
-    height: { ideal: 720, max: 720 },
+    width: { ideal: 1920, max: 1920 },
+    height: { ideal: 1080, max: 1080 },
     frameRate: { ideal: 30, max: 30 }
   };
 }
@@ -4459,13 +4459,21 @@ async function acquireCallCameraTrack(facing, exact) {
 }
 // Device mic only + earbuds output only (22 Dec 2026, Leaf): the mic is
 // ALWAYS the phone/tablet built-in mic, never the earbuds/AirPods mic.
-// With the built-in mic capturing, Android Chrome keeps connected earbuds
-// on the A2DP media route, so the other person's voice still comes in the
-// earbuds while Leaf speaks into the device mic. (Forcing the Bluetooth
-// mic, tried earlier, was silent on his tablet and added a check delay.)
+// Audio effects are OFF on purpose: on Android, Chromium enters
+// communication/SCO mode when a mic stream opens WITH effects
+// (echo/noise/gain), which abandons the earbuds' A2DP route and drops
+// the other person's voice onto the phone/tablet speaker (Leaf's report
+// after the effects-on build). Effects-off capture keeps earbuds on
+// A2DP, so the voice comes in the earbuds while Leaf speaks into the
+// device mic -- and with earbuds in, there is no speaker-to-mic echo
+// path to cancel anyway. Tradeoff: raw mic; on loudspeaker (no
+// earbuds) some echo is possible. First capture uses NO explicit
+// deviceId (the default route that previously gave earbuds output);
+// ensureBuiltInMic only swaps if that default landed on a Bluetooth
+// mic, using these same effects-off constraints.
 function callAudioConstraints(deviceId) {
-  const audio = { echoCancellation: true, noiseSuppression: true,
-    autoGainControl: true, latency: { ideal: 0 } };
+  const audio = { echoCancellation: false, noiseSuppression: false,
+    autoGainControl: false, latency: { ideal: 0 } };
   if (deviceId) audio.deviceId = { exact: deviceId };
   return audio;
 }
@@ -4556,7 +4564,7 @@ function tuneCallLatency(call) {
         if (!params.encodings || !params.encodings.length) params.encodings = [{}];
         if (sender.track.kind === 'video') {
           params.degradationPreference = 'maintain-framerate';
-          params.encodings[0].maxBitrate = 1200000;
+          params.encodings[0].maxBitrate = 2500000;
           params.encodings[0].priority = 'high';
           params.encodings[0].networkPriority = 'high';
         } else if (sender.track.kind === 'audio') {
