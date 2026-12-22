@@ -1225,7 +1225,7 @@ const sb = createClient(SUPABASE_URL, SUPABASE_ANON_KEY);
 // New logins store the epoch and persist/multi-device normally after that.
 // For a future one-time clear of all logins, just bump this string.
 const SESSION_EPOCH = '2026-12-21-clear-v1';
-const BUILD_VERSION = '2026-12-22-1543';
+const BUILD_VERSION = '2026-12-22-1606';
 // Pure decision, unit-tested: only a session carrying the current epoch
 // may auto-login; missing/mismatched epoch (old login) is cleared.
 function sessionEpochValid(savedUser, epoch) {
@@ -4361,6 +4361,12 @@ async function fetchOtherCallPresence() {
 // (without TURN, calls often only connect on the same WiFi).
 // Real Metered TURN (account diaryleaf): fetch fresh iceServers from the
 // credentials endpoint; on any failure use the static list below.
+// ExpressTURN free relay (1000 GB/month, port 3478) is primary;
+// Metered (500 MB/month, ports 80/443) stays as backup for strict networks.
+const DIARY_EXPRESS_TURN = [
+  { urls: 'turn:free.expressturn.com:3478', username: '000000002113313687', credential: '/VwdN2l6X0Or+oIJ4UvrGi4GNPk=' },
+  { urls: 'turn:free.expressturn.com:3478?transport=tcp', username: '000000002113313687', credential: '/VwdN2l6X0Or+oIJ4UvrGi4GNPk=' }
+];
 const DIARY_TURN_FALLBACK = [
   { urls: 'stun:stun.relay.metered.ca:80' },
   { urls: 'turn:global.relay.metered.ca:80', username: 'c2a41f33f1f7e95d0165f6f2', credential: 'W9K241VCNz5NOlMy' },
@@ -4384,9 +4390,9 @@ async function diaryIceServers() {
     if (!res.ok) throw new Error('turn credentials ' + res.status);
     const list = await res.json();
     if (!Array.isArray(list) || !list.length) throw new Error('turn credentials empty');
-    return googleStun.concat(list);
+    return googleStun.concat(DIARY_EXPRESS_TURN, list);
   } catch(e) {
-    return googleStun.concat(DIARY_TURN_FALLBACK);
+    return googleStun.concat(DIARY_EXPRESS_TURN, DIARY_TURN_FALLBACK);
   }
 }
 function createDiaryPeer(retriesLeft, iceServers) {
