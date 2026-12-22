@@ -1225,7 +1225,7 @@ const sb = createClient(SUPABASE_URL, SUPABASE_ANON_KEY);
 // New logins store the epoch and persist/multi-device normally after that.
 // For a future one-time clear of all logins, just bump this string.
 const SESSION_EPOCH = '2026-12-21-clear-v1';
-const BUILD_VERSION = '2026-12-22-1513';
+const BUILD_VERSION = '2026-12-22-1521';
 // Pure decision, unit-tested: only a session carrying the current epoch
 // may auto-login; missing/mismatched epoch (old login) is cleared.
 function sessionEpochValid(savedUser, epoch) {
@@ -4359,7 +4359,22 @@ function createDiaryPeer(retriesLeft) {
   myPeerId = makeCallPeerId();
   diaryPeerReady = false;
   if (diaryPeer) { try { diaryPeer.destroy(); } catch(e) {} }
-  diaryPeer = new Peer(myPeerId, { debug: 0 });
+  // Cross-network calls: STUN finds the public route; free TURN relays
+  // carry media when both sides are behind strict NAT / different networks
+  // (without TURN, calls often only connect on the same WiFi).
+  diaryPeer = new Peer(myPeerId, {
+    debug: 0,
+    config: {
+      iceTransportPolicy: 'all',
+      iceServers: [
+        { urls: 'stun:stun.l.google.com:19302' },
+        { urls: 'stun:stun1.l.google.com:19302' },
+        { urls: 'turn:openrelay.metered.ca:80', username: 'openrelayproject', credential: 'openrelayproject' },
+        { urls: 'turn:openrelay.metered.ca:443', username: 'openrelayproject', credential: 'openrelayproject' },
+        { urls: 'turns:openrelay.metered.ca:443', username: 'openrelayproject', credential: 'openrelayproject' }
+      ]
+    }
+  });
   diaryPeer.on('open', () => { diaryPeerReady = true; startCallPresence(); });
   diaryPeer.on('call', onIncomingCall);
   diaryPeer.on('connection', conn => {
