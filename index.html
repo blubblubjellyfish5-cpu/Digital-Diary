@@ -1225,7 +1225,7 @@ const sb = createClient(SUPABASE_URL, SUPABASE_ANON_KEY);
 // New logins store the epoch and persist/multi-device normally after that.
 // For a future one-time clear of all logins, just bump this string.
 const SESSION_EPOCH = '2026-12-21-clear-v1';
-const BUILD_VERSION = '2026-12-22-1606';
+const BUILD_VERSION = '2026-12-22-1619';
 // Pure decision, unit-tested: only a session carrying the current epoch
 // may auto-login; missing/mismatched epoch (old login) is cleared.
 function sessionEpochValid(savedUser, epoch) {
@@ -4554,7 +4554,7 @@ async function acquireCallCameraTrack(facing, exact) {
 }
 async function getCallMedia(video) {
   stopCallMic(); // fresh tracks every call; nothing left running from before
-  const audio = { echoCancellation: true, noiseSuppression: true, autoGainControl: true };
+  const audio = { echoCancellation: false, noiseSuppression: false, autoGainControl: false };
   try {
     callStream = await navigator.mediaDevices.getUserMedia({
       audio, video: video ? callVideoConstraints(callFacingMode, false) : false
