@@ -7,7 +7,6 @@
 <link rel="preconnect" href="https://fonts.googleapis.com"/>
 <link href="https://fonts.googleapis.com/css2?family=Poppins:wght@300;400;500;600;700&family=Caveat:wght@400;500;600;700&display=swap" rel="stylesheet"/>
 <script src="https://cdn.jsdelivr.net/npm/@supabase/supabase-js@2"></script>
-<script src="https://cdn.jsdelivr.net/npm/chart.js@4.4.0/dist/chart.umd.min.js"></script>
 <script src="https://unpkg.com/peerjs@1.5.4/dist/peerjs.min.js"></script>
 <style>
 :root {
@@ -1233,7 +1232,7 @@ const sb = createClient(SUPABASE_URL, SUPABASE_ANON_KEY);
 // New logins store the epoch and persist/multi-device normally after that.
 // For a future one-time clear of all logins, just bump this string.
 const SESSION_EPOCH = '2026-12-21-clear-v1';
-const BUILD_VERSION = '2026-12-21-1905';
+const BUILD_VERSION = '2026-12-22-1204';
 // Pure decision, unit-tested: only a session carrying the current epoch
 // may auto-login; missing/mismatched epoch (old login) is cleared.
 function sessionEpochValid(savedUser, epoch) {
@@ -1257,6 +1256,7 @@ let chatPollTimer = null;
 let realtimeSetupDone = false;
 let chatDeletedIds = new Set();
 let chatRecentIds = new Map();
+let sessionGeneration = 0; // bumped on logout; stale async work checks it
 const realtimeDeviceSuffix = Math.random().toString(36).slice(2, 10);
 
 // Chat select mode
@@ -1271,9 +1271,9 @@ let logoutCountdownInterval = null;
 let inactivityCheckInterval = null;
 let lastActivityAt = 0;
 let lastTimerResetAt = 0;
-// Idle limit: Leaf 12 hours, Sleep 1 hour.
+// Idle limit: 1 hour for BOTH Leaf and Sleep (Leaf, 22 Dec 2026).
 function inactivityLimitFor(username) {
-  return username === 'Leaf' ? 12 * 60 * 60 * 1000 : 60 * 60 * 1000;
+  return 60 * 60 * 1000;
 }
 function inactivityLimit() {
   return inactivityLimitFor(currentUser && currentUser.username);
@@ -1281,7 +1281,7 @@ function inactivityLimit() {
 const WARNING_BEFORE = 60 * 1000; // show warning 60s before logout
 
 // Login persistence: ONLY Leaf stays logged in across reopen (localStorage
-// + last-activity, 12h idle limit). Sleep is sessionStorage-only: closing
+// + last-activity, 1h idle limit). Sleep is sessionStorage-only: closing
 // the app/browser clears it, so Sleep logs in fresh on every reopen.
 const DIARY_USER_KEY = 'diary_user';
 const DIARY_ACTIVITY_KEY = 'diary_last_activity';
@@ -1444,7 +1444,7 @@ function logout() {
   if (typeof stopCallPresence === 'function') stopCallPresence();
   if (typeof diaryPeer !== 'undefined' && diaryPeer) {
     try { diaryPeer.destroy(); } catch(e) {}
-    diaryPeer = null; diaryPeerReady = false;
+    diaryPeer = null; diaryPeerReady = false; callSetupForUser = null;
   }
   clearInactivityTimers(true);
   if (currentUser && currentUser.username === 'Leaf') {
@@ -1452,6 +1452,23 @@ function logout() {
     pushTokenSaved = null;
   }
   clearDiarySession();
+  sessionGeneration++;
+  // Clear per-session chat/UI state so nothing leaks into the next login
+  // on this browser (stale DOM, selection, reply, drafts, tombstones).
+  allChat = []; chatDeletedIds = new Set(); chatRecentIds = new Map();
+  chatSelectMode = false; chatSelected = new Set();
+  try { cancelReply(); } catch(e) {}
+  try { closeReactionBar(); } catch(e) {}
+  try {
+    chatDomNodes.clear(); chatLastRenderSig = ''; chatPrevItemKeys = new Set();
+    const cm = document.getElementById('chat-messages'); if (cm) cm.innerHTML = '';
+    const ci = document.getElementById('chat-input'); if (ci) ci.value = '';
+    const cs = document.getElementById('chat-search'); if (cs) cs.value = '';
+    const bar = document.getElementById('chat-select-bar'); if (bar) bar.classList.remove('active');
+  } catch(e) {}
+  if (typeof stopWallpaperPolling === 'function') stopWallpaperPolling();
+  clearTimeout(chatReconcileTimer); chatReconcileTimer = null;
+  chatLoadPending = false; chatLoadPendingRecent = true;
   currentUser = null;
   hideTypingIndicator();
   stopOnlineStatus();
@@ -1472,7 +1489,12 @@ function logout() {
 }
 
 // ===================== APP INIT =====================
+let initAppInFlight = false;
 async function initApp() {
+  if (initAppInFlight || !currentUser) return;
+  initAppInFlight = true;
+  const initGen = sessionGeneration;
+  try {
   document.getElementById('login-screen').style.display = 'none';
   document.getElementById('app').style.display = 'flex';
   document.body.classList.add('sidebar-hidden');
@@ -1485,6 +1507,7 @@ async function initApp() {
     loadMails(),
     loadUserNotes(),
   ]);
+  if (!currentUser || initGen !== sessionGeneration) return; // logged out mid-load
   setupRealtime();
   startChatPolling();
   renderHome();
@@ -1497,6 +1520,7 @@ async function initApp() {
   startInactivityTimer();
   setupBeforeUnload();
   setTimeout(maybeRequestLeafNotificationPermission, 800);
+  } finally { initAppInFlight = false; }
 }
 
 function updateSidebarUser() {
@@ -1510,7 +1534,7 @@ function updateSidebarUser() {
 // Pure decision, unit-tested: log out only after the full idle limit and
 // never while a call is ringing/calling/connected (defer until it ends).
 function idleLogoutDue(now, lastActivity, state, limit) {
-  return (now - lastActivity >= limit) && state === 'idle';
+  return (now - lastActivity >= limit) && (state === 'idle' || state === 'not-here');
 }
 function currentCallState() {
   return (typeof callState !== 'undefined' && callState) ? callState : 'idle';
@@ -1539,7 +1563,7 @@ function startInactivityTimer() {
   const limit = inactivityLimit();
   // Warning 60s before the user's idle limit
   warningTimer = setTimeout(() => {
-    if (currentCallState() === 'idle') showLogoutWarning();
+    if (currentCallState() === 'idle' || currentCallState() === 'not-here') showLogoutWarning();
   }, limit - WARNING_BEFORE);
   // Actual logout at the limit (wall-clock check also runs every 30s and
   // on tab return, since timers pause/throttle in background or sleep)
@@ -1552,6 +1576,7 @@ function startInactivityTimer() {
 function showLogoutWarning() {
   const el = document.getElementById('auto-logout-warning');
   el.style.display = 'flex';
+  if (logoutCountdownInterval) clearInterval(logoutCountdownInterval);
   let secs = 60;
   document.getElementById('logout-countdown').textContent = secs;
   logoutCountdownInterval = setInterval(() => {
@@ -1645,6 +1670,7 @@ function safeToAutoReload() {
   const ci = document.getElementById('chat-input');
   if (ci && ci.value && ci.value.trim()) return false;
   if (typeof noteUnsaved !== 'undefined' && Object.values(noteUnsaved).some(v => v)) return false;
+  if (document.querySelector('.modal-overlay.open, .crop-modal.open')) return false;
   const ae = document.activeElement;
   if (ae && (ae.tagName === 'TEXTAREA' || (ae.tagName === 'INPUT' && ae.value))) return false;
   return true;
@@ -1665,7 +1691,10 @@ async function checkForNewVersion() {
 setInterval(() => { try { checkForNewVersion(); } catch(e) {} }, 5 * 60 * 1000);
 
 // ===================== UNSAVED CHANGES / BEFORE UNLOAD =====================
+let beforeUnloadReady = false;
 function setupBeforeUnload() {
+  if (beforeUnloadReady) return; // initApp runs on every login
+  beforeUnloadReady = true;
   window.addEventListener('beforeunload', (e) => {
     const hasUnsaved = Object.values(noteUnsaved).some(v => v);
     if (hasUnsaved) {
@@ -1815,7 +1844,7 @@ function dedupeChatTemps(list) {
 }
 function appendChatMessage(message) {
   if (!message || message.id == null) return false;
-  chatDeletedIds.delete(String(message.id));
+  if (chatDeletedIds.has(String(message.id))) return false; // delete echo race
   chatRecentIds.set(String(message.id), Date.now());
   const beforeSig = chatListSig(allChat);
   // NOTE: this must NOT go through mergeChatMessages with [message] as the
@@ -1874,6 +1903,8 @@ async function loadChat(recentOnly) {
     return;
   }
   chatLoadInFlight = true;
+  const loadUser = currentUser && currentUser.username;
+  const loadGen = sessionGeneration;
   try {
     const seq = ++chatLoadSeq;
     let query = sb.from('chat_messages').select('*');
@@ -1881,6 +1912,7 @@ async function loadChat(recentOnly) {
       ? query.order('created_at', { ascending: false }).limit(100)
       : query.order('created_at', { ascending: true });
     const { data, error } = await query;
+    if (!currentUser || currentUser.username !== loadUser || loadGen !== sessionGeneration) return;
     if (seq !== chatLoadSeq) return; // an older request must not erase newer rows
     if (error) { console.error('loadChat:', error.message, error.code); return; }
     const rows = recentOnly ? (data || []).slice().reverse() : (data || []);
@@ -1907,7 +1939,7 @@ async function loadChat(recentOnly) {
     renderChat();
   } finally {
     chatLoadInFlight = false;
-    if (chatLoadPending) {
+    if (chatLoadPending && currentUser && loadGen === sessionGeneration) {
       const againRecent = chatLoadPendingRecent;
       chatLoadPending = false; chatLoadPendingRecent = true;
       loadChat(againRecent);
@@ -2072,7 +2104,7 @@ function setupRealtime() {
 
   const chatCh = sb.channel('chat-rt-' + realtimeDeviceSuffix)
     .on('postgres_changes', { event: 'INSERT', schema: 'public', table: 'chat_messages' }, async (payload) => {
-      hideTypingIndicator();
+      if (payload && payload.new && payload.new.author === typingUser) hideTypingIndicator();
       try { maybeNotifyNewMessage(payload && payload.new); } catch(e) {}
       // Render the payload immediately on this device; the fetch below then
       // reconciles reactions/replies without being able to erase the row.
@@ -2570,6 +2602,11 @@ function getFilteredUpdates() {
   return list;
 }
 
+function parseSeenBy(v) {
+  if (Array.isArray(v)) return v;
+  if (typeof v === 'string') { try { const x = JSON.parse(v || '[]'); return Array.isArray(x) ? x : []; } catch(e) { return []; } }
+  return [];
+}
 async function renderUpdates() {
   const el = document.getElementById('updates-list');
   if (!el) return;
@@ -2577,7 +2614,7 @@ async function renderUpdates() {
   if (!list.length) { el.innerHTML = '<div class="empty"><div class="icon">📝</div><p>No updates found</p></div>'; return; }
   for (const u of list) {
     if (u.author !== currentUser.username) {
-      const seen = Array.isArray(u.seen_by) ? u.seen_by : (typeof u.seen_by === 'string' ? JSON.parse(u.seen_by || '[]') : []);
+      const seen = parseSeenBy(u.seen_by);
       const alreadySeen = seen.find(s => typeof s === 'object' ? s.username === currentUser.username : s === currentUser.username);
       if (!alreadySeen) {
         const newSeen = [...seen, { username: currentUser.username, at: new Date().toISOString() }];
@@ -2592,7 +2629,7 @@ async function renderUpdates() {
     const now = new Date();
     const created = new Date(u.created_at);
     const canEdit = isMine && (now - created) < 10 * 60 * 1000;
-    const seen = Array.isArray(u.seen_by) ? u.seen_by : (typeof u.seen_by === 'string' ? JSON.parse(u.seen_by || '[]') : []);
+    const seen = parseSeenBy(u.seen_by);
     const seenText = seen.length ? seen.map(s => typeof s === 'object' ? s.username : s).join(', ') + ' viewed' : '';
     const replyCount = (allReplies[u.id] || []).length;
     const div = document.createElement('div');
@@ -2787,7 +2824,7 @@ function fillChatMsgNode(div, m, isGroupStart, isGroupEnd, byId) {
   const isOwn = !!(currentUser && m.author === currentUser.username);
   div.className = 'chat-msg' + (isOwn ? ' own' : '') + (isGroupEnd ? ' last' : '') + (!isGroupStart ? ' grp' : '') + (m.reaction ? ' has-reaction' : '');
   div.id = `chat-msg-${m.id}`;
-  const selectedHighlight = (isOwn && chatSelectMode && chatSelected.has(m.id)) ? 'outline:2px solid var(--accent4);outline-offset:2px;border-radius:16px;' : '';
+  const selectedHighlight = (isOwn && chatSelectMode && chatSelected.has(String(m.id))) ? 'outline:2px solid var(--accent4);outline-offset:2px;border-radius:16px;' : '';
   // Optimistic (not yet saved) messages get no menu: react/reply/delete
   // need a real server id.
   const menuHTML = m._temp ? '' : `
@@ -2798,11 +2835,11 @@ function fillChatMsgNode(div, m, isGroupStart, isGroupEnd, byId) {
         ${isOwn ? (!chatSelectMode ? `<button class="chat-msg-dropdown-item" onclick="enterSelectAndCheck('${m.id}')">☑ Select</button>` : `<button class="chat-msg-dropdown-item" onclick="checkMsgFromMenu('${m.id}')">☑ Select this</button>`) : ''}
         ${isOwn ? `<button class="chat-msg-dropdown-item danger" onclick="closeChatMsgMenu('menu-${m.id}');confirmDeleteSingleMessage('${m.id}')">🗑️ Delete</button>` : ''}
       </div>`;
-  const checkboxHTML = (isOwn && chatSelectMode && !m._temp) ? `<input type="checkbox" class="chat-select-cb" data-id="${m.id}" onchange="onChatSelect(this)" style="margin:0 4px;accent-color:var(--accent4);width:16px;height:16px;cursor:pointer;align-self:center;" ${chatSelected.has(m.id) ? 'checked' : ''}/>` : '';
+  const checkboxHTML = (isOwn && chatSelectMode && !m._temp) ? `<input type="checkbox" class="chat-select-cb" data-id="${m.id}" onchange="onChatSelect(this)" style="margin:0 4px;accent-color:var(--accent4);width:16px;height:16px;cursor:pointer;align-self:center;" ${chatSelected.has(String(m.id)) ? 'checked' : ''}/>` : '';
   div.innerHTML = `
       <div class="chat-msg-wrap">
         ${checkboxHTML}
-        <div class="avatar" id="chat-avatar-${m.id}" style="width:30px;height:30px;font-size:12px;flex-shrink:0;">${m.author[0].toUpperCase()}</div>
+        <div class="avatar" id="chat-avatar-${m.id}" style="width:30px;height:30px;font-size:12px;flex-shrink:0;">${esc((m.author || '?')[0].toUpperCase())}</div>
         <div class="chat-bubble" data-msg-id="${m.id}" style="${selectedHighlight}" ondblclick="openReactionBar('${m.id}', this)" title="Double-tap to react">
           ${!isOwn && isGroupStart ? `<div class="msg-author">${esc(m.author)}</div>` : ''}
           ${quoteHTML(m, byId)}
@@ -2850,7 +2887,7 @@ function renderChat() {
       const isGroupEnd = i === msgs.length - 1 || msgs[i + 1].author !== m.author;
       const quoted = m.reply_to ? byId.get(String(m.reply_to)) : null;
       const sig = chatMsgDataSig(m) + '|' + (isOwn ? 1 : 0) + (isGroupStart ? 1 : 0) + (isGroupEnd ? 1 : 0) +
-        '|' + (chatSelectMode ? 1 : 0) + (chatSelected.has(m.id) ? 1 : 0) +
+        '|' + (chatSelectMode ? 1 : 0) + (chatSelected.has(String(m.id)) ? 1 : 0) +
         '|av' + chatAvatarVersion + '|q:' + (quoted ? chatMsgDataSig(quoted) : (m.reply_to ? 'missing' : ''));
       items.push({ key: 'msg:' + m.id, sig, m, isGroupStart, isGroupEnd });
     }
@@ -2948,7 +2985,7 @@ function enterSelectAndCheck(msgId) {
     const bar = document.getElementById('chat-select-bar');
     if (bar) bar.classList.add('active');
   }
-  chatSelected.add(msgId);
+  chatSelected.add(String(msgId));
   renderChat();
   const countEl = document.getElementById('chat-select-count');
   const delBtn = document.getElementById('chat-delete-selected-btn');
@@ -2958,7 +2995,7 @@ function enterSelectAndCheck(msgId) {
 
 function checkMsgFromMenu(msgId) {
   closeChatMsgMenu('menu-' + msgId);
-  chatSelected.add(msgId);
+  chatSelected.add(String(msgId));
   renderChat();
   const countEl = document.getElementById('chat-select-count');
   const delBtn = document.getElementById('chat-delete-selected-btn');
@@ -2969,7 +3006,7 @@ function checkMsgFromMenu(msgId) {
 function confirmDeleteSingleMessage(msgId) {
   showConfirm('Delete Message?', 'This message will be permanently deleted.', 'Delete', async () => {
     try {
-      const target = allChat.find(m => m.id === msgId);
+      const target = allChat.find(m => String(m.id) === String(msgId));
       if (target && target.image_path) { try { await sb.storage.from('chat-photos').remove([target.image_path]); } catch(e) {} }
       const { error } = await sb.from('chat_messages').delete().eq('id', msgId);
       if (error) { console.error(error); toast('Could not delete', 'error'); return; }
@@ -3016,7 +3053,7 @@ function deleteSelectedMessages() {
   showConfirm('Delete Messages?', `Delete ${count} selected message${count > 1 ? 's' : ''}? This cannot be undone.`, 'Delete', async () => {
     const ids = [...chatSelected];
     try {
-      const paths = allChat.filter(m => ids.includes(m.id) && m.image_path).map(m => m.image_path);
+      const paths = allChat.filter(m => ids.includes(String(m.id)) && m.image_path).map(m => m.image_path);
       if (paths.length) { try { await sb.storage.from('chat-photos').remove(paths); } catch(e) {} }
       const { error } = await sb.from('chat_messages').delete().in('id', ids);
       if (error) { console.error(error); toast('Messages could not be deleted', 'error'); return; }
@@ -3657,6 +3694,7 @@ function showPage(name) {
 
 // ===================== LAST ACTIVE DB =====================
 async function updateLastActiveDB() {
+  if (!currentUser) return; // a send may finish after logout
   const now = new Date().toISOString();
   await sb.from('users').update({ last_active: now }).eq('id', currentUser.id);
   currentUser.last_active = now;
@@ -3847,9 +3885,10 @@ async function compressPhoto(file) {
   const max = 1280;
   const scale = Math.min(1, max / Math.max(bmp.width, bmp.height));
   const canvas = document.createElement('canvas');
-  canvas.width = Math.round(bmp.width * scale);
-  canvas.height = Math.round(bmp.height * scale);
+  canvas.width = Math.max(1, Math.round(bmp.width * scale));
+  canvas.height = Math.max(1, Math.round(bmp.height * scale));
   canvas.getContext('2d').drawImage(bmp, 0, 0, canvas.width, canvas.height);
+  if (bmp.close) bmp.close();
   return new Promise(res => canvas.toBlob(res, 'image/jpeg', 0.8));
 }
 async function sendPhotoMessage(input) {
@@ -3862,6 +3901,7 @@ async function sendPhotoMessage(input) {
   let temp = null;
   try {
     const blob = await compressPhoto(file);
+    if (!blob) throw new Error('photo compress failed');
     // Optimistic preview bubble while the upload runs in the background.
     temp = {
       id: 'tmp-' + Date.now() + '-' + Math.random().toString(36).slice(2, 8),
@@ -3873,7 +3913,7 @@ async function sendPhotoMessage(input) {
     cancelReply();
     appendChatMessage(temp);
     renderChat();
-    const path = currentUser.username + '/' + Date.now() + '.jpg';
+    const path = currentUser.username + '/' + Date.now() + '-' + Math.random().toString(36).slice(2, 8) + '.jpg';
     const { error: upErr } = await sb.storage.from('chat-photos').upload(path, blob, { contentType: 'image/jpeg' });
     if (upErr) throw upErr;
     const row = { author: currentUser.username, message: caption, image_path: path, created_at: temp.created_at };
@@ -3917,6 +3957,7 @@ let wallpaperSettingsSig = null;
 let wallpaperSaveTimer = null;
 let wallpaperLastLocalChange = 0;
 let wallpaperLocalOnlyToastShown = false;
+let wallpaperRefreshInFlight = false, wallpaperLastRefreshAt = 0, wallpaperGeneration = 0;
 function wallpaperPublicUrl(path) {
   const { data } = sb.storage.from('chat-photos').getPublicUrl(path || WALLPAPER_PATH);
   return (data ? data.publicUrl : '') + '?t=' + Date.now();
@@ -3990,6 +4031,7 @@ async function saveWallpaperSettings() {
     if (error) throw error;
     wallpaperSettingsSig = sig;
     lsSet(WALLPAPER_SETTINGS_LS_KEY, sig);
+    syncWallpaperSliders(); applyWallpaperStyle();
   } catch(e) {
     // Bucket still refusing: keep settings on this device so blur/opacity
     // survive reloads here; warn softly once, never spam on slider moves.
@@ -4056,8 +4098,16 @@ async function refreshWallpaperFile(key) {
   } catch(e) { /* network hiccup: keep current file */ }
 }
 async function refreshWallpaper(force) {
-  await Promise.all(Object.keys(WALLPAPER_FILES).map(refreshWallpaperFile));
-  applyOrientationWallpaper();
+  if (wallpaperRefreshInFlight) return; // overlapping polls/open-chat refreshes
+  if (!force && Date.now() - wallpaperLastRefreshAt < 15000) return;
+  wallpaperRefreshInFlight = true;
+  const gen = wallpaperGeneration;
+  try {
+    await Promise.all(Object.keys(WALLPAPER_FILES).map(refreshWallpaperFile));
+    if (gen !== wallpaperGeneration) return; // removed/replaced mid-refresh
+    wallpaperLastRefreshAt = Date.now();
+    applyOrientationWallpaper();
+  } finally { wallpaperRefreshInFlight = false; }
 }
 window.matchMedia('(orientation: portrait)').addEventListener('change', applyOrientationWallpaper);
 let wallpaperResizeTimer = null;
@@ -4065,6 +4115,11 @@ window.addEventListener('resize', () => {
   clearTimeout(wallpaperResizeTimer);
   wallpaperResizeTimer = setTimeout(applyOrientationWallpaper, 200);
 });
+function stopWallpaperPolling() {
+  if (wallpaperPollTimer) clearInterval(wallpaperPollTimer);
+  wallpaperPollTimer = null;
+  clearTimeout(wallpaperSaveTimer); wallpaperSaveTimer = null;
+}
 function startWallpaperPolling() {
   refreshWallpaper(false);
   refreshWallpaperSettings();
@@ -4216,6 +4271,7 @@ async function saveWallpaperCrop() {
       if (error) throw error;
     }
     cancelWallpaperCrop();
+    wallpaperGeneration++;
     await refreshWallpaper(true);
     toast('Wallpaper updated', 'success');
   } catch(e) {
@@ -4232,6 +4288,8 @@ async function removeChatWallpaper() {
     const { error } = await sb.storage.from('chat-photos')
       .remove([WALLPAPER_PORTRAIT_PATH, WALLPAPER_LANDSCAPE_PATH, WALLPAPER_PATH]);
     if (error) { toast('Wallpaper could not be removed', 'error'); return; }
+    wallpaperGeneration++;
+    wallpaperLastRefreshAt = Date.now();
     Object.keys(wallpaperBlobs).forEach(k => {
       if (wallpaperBlobs[k]) URL.revokeObjectURL(wallpaperBlobs[k].url);
       wallpaperBlobs[k] = null;
@@ -4257,6 +4315,7 @@ let callRemoteCameraOn = true; // other side camera, via signal + track events
 let callFacingMode = 'user'; // user (front) | environment (back); front every new call
 let callRemoteFacingMode = 'user'; // other side's camera, via facing signal/metadata
 let callFlipBusy = false;
+let callAcceptBusy = false;
 let callFacingTimer = null; // periodic facing resend during video calls
 let callRawStream = null; // device mic + camera before mic-strength gain
 let callAudioContext = null;
@@ -4364,8 +4423,11 @@ function createDiaryPeer(retriesLeft) {
   });
   diaryPeer.on('disconnected', () => { try { diaryPeer.reconnect(); } catch(e) {} });
 }
+let callSetupForUser = null;
 async function setupDiaryCall() {
   updateIgChatHeader();
+  if (diaryPeer && callSetupForUser === (currentUser && currentUser.username)) return;
+  callSetupForUser = currentUser && currentUser.username;
   const other = otherDiaryUser();
   if (!other || typeof Peer === 'undefined') return;
   const pair = [currentUser.username, other.username].sort().join('|');
@@ -4408,8 +4470,14 @@ function wireDataConn(conn) {
 }
 function sendCallSignal(type, extra) {
   const payload = Object.assign({ type }, extra || {});
-  if (dataConn && dataConn.open) { dataConn.send(payload); return; }
-  if (dataConn && !dataConn.open) { dataConn.on('open', () => { try { dataConn.send(payload); } catch(e) {} }); return; }
+  try {
+    if (dataConn && dataConn.open) { dataConn.send(payload); return; }
+    const pcState = dataConn && dataConn.peerConnection && dataConn.peerConnection.connectionState;
+    if (dataConn && !dataConn.open && pcState !== 'closed' && pcState !== 'failed' && pcState !== 'disconnected') {
+      dataConn.on('open', () => { try { dataConn.send(payload); } catch(e) {} }); return;
+    }
+    if (dataConn) { try { dataConn.close(); } catch(e) {} dataConn = null; }
+  } catch(e) { dataConn = null; }
   if (diaryPeer && otherPeerId) {
     const conn = diaryPeer.connect(otherPeerId);
     dataConn = conn; wireDataConn(conn);
@@ -4843,6 +4911,7 @@ function setCallStatus(text) {
 function showCallNotHere() {
   if (callState === 'idle' || callState === 'ending') return;
   callState = 'not-here';
+  bridgeCallScreen(false);
   sendPushToLeaf('call_end');
   stopCallVibrate();
   stopCallTimer();
@@ -4932,15 +5001,18 @@ function onIncomingCall(call) {
   call.on('close', () => { if (callState === 'ringing') showCallEndStatus('Call ended'); });
 }
 async function acceptDiaryCall() {
-  if (!incomingMediaCall) return;
+  if (!incomingMediaCall || callAcceptBusy) return;
+  callAcceptBusy = true;
   try { await getCallMedia(callType === 'video'); } catch(e) {
+    callAcceptBusy = false;
     const msg = callPermissionMessage(callType === 'video');
     sendCallSignal('declined');
     resetCallUI('idle');
     toast(msg, 'error');
     return;
   }
-  if (!incomingMediaCall) { stopCallMic(); return; } // caller hung up during prompt
+  callAcceptBusy = false;
+  if (!incomingMediaCall || callState !== 'ringing') { stopCallMic(); return; } // caller hung up during prompt
   stopCallVibrate();
   bridgeStopVibration();
   bridgeCallScreen(true); // keep screen on; system routes audio
@@ -4954,6 +5026,7 @@ async function acceptDiaryCall() {
 }
 function wireMediaCall(call) {
   call.on('stream', stream => {
+    if (mediaCall !== call || (callState !== 'calling' && callState !== 'connected')) return;
     callRemoteStream = stream;
     const audio = document.getElementById('call-remote-audio');
     audio.srcObject = stream;
@@ -4978,7 +5051,7 @@ function wireMediaCall(call) {
   call.on('close', () => {
     if (callState === 'connected' || callState === 'calling') showCallEndStatus('Call ended');
   });
-  call.on('error', () => { showCallEndStatus('Call could not connect'); });
+  call.on('error', () => { if (mediaCall === call) showCallEndStatus('Call could not connect'); });
 }
 function toggleCallMute() {
   if (!callStream) return;
@@ -5040,6 +5113,7 @@ function resetCallUI(state) {
   callFacingMode = 'user';
   callRemoteFacingMode = 'user';
   callFlipBusy = false;
+  callAcceptBusy = false;
   callCameraOn = true;
   callRemoteCameraOn = true;
   stopCallMic(); // mic + camera tracks fully stopped
