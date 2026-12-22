@@ -1225,7 +1225,7 @@ const sb = createClient(SUPABASE_URL, SUPABASE_ANON_KEY);
 // New logins store the epoch and persist/multi-device normally after that.
 // For a future one-time clear of all logins, just bump this string.
 const SESSION_EPOCH = '2026-12-21-clear-v1';
-const BUILD_VERSION = '2026-12-22-1521';
+const BUILD_VERSION = '2026-12-22-1524';
 // Pure decision, unit-tested: only a session carrying the current epoch
 // may auto-login; missing/mismatched epoch (old login) is cleared.
 function sessionEpochValid(savedUser, epoch) {
@@ -4252,6 +4252,7 @@ let callPeerBase = null, callPeerUserHash = null, callPresenceLastAt = 0;
 let mediaCall = null, dataConn = null, incomingMediaCall = null, callStream = null;
 let callTimerInt = null, callStartedAt = 0, callMuted = false, callState = 'idle'; // idle|calling|ringing|connected|not-here|ending
 let callEndTimer = null;
+let callWatchdogInt = null; // remote-ended watchdog (ICE/track state)
 let vibrateInt = null;
 let callAudioOff = false; // incoming audio muted by me (deafen); default on every call
 let callRemoteStream = null;
@@ -4407,10 +4408,36 @@ async function setupDiaryCall() {
   createDiaryPeer(2);
   } finally { callSetupInFlight = false; }
 }
+// Close the signal channel AFTER a short delay so an 'ended'/'declined'
+// message already queued on it actually flushes to the other side first.
+// Global is nulled immediately: the next call always builds a fresh
+// connection instead of reusing a stale/closed one (a stale dataConn was
+// swallowing 'ended' signals, so the other side kept ringing/talking).
+function scheduleDataConnClose(delayMs) {
+  const conn = dataConn;
+  dataConn = null;
+  if (!conn) return;
+  setTimeout(() => { try { conn.close(); } catch(e) {} }, delayMs == null ? 800 : delayMs);
+}
+function stopCallWatchdog() {
+  if (callWatchdogInt) clearInterval(callWatchdogInt);
+  callWatchdogInt = null;
+}
+// Remote side hung up / connection died: end UI in ANY non-idle state.
+function remoteCallEnded(text) {
+  if (callState === 'idle' || callState === 'ending') return;
+  showCallEndStatus(text || 'Call ended');
+}
 function wireDataConn(conn) {
   conn.on('open', () => {
     if (callType === 'video' && (callState === 'calling' || callState === 'connected'))
       try { conn.send({ type: 'facing', facing: callFacingMode }); } catch(e) {}
+  });
+  conn.on('close', () => {
+    // The other side closes its signal channel shortly after hanging up.
+    // If that channel is still OUR current one and a call is live, the
+    // call is over even if the 'ended' message itself was lost.
+    if (conn === dataConn) remoteCallEnded('Call ended');
   });
   conn.on('data', msg => {
     if (!msg || !msg.type) return;
@@ -4433,20 +4460,32 @@ function wireDataConn(conn) {
         updateCallVideoUI();
       }
     } else if (msg.type === 'declined') {
-      showCallEndStatus('Call declined');
+      remoteCallEnded('Call declined');
     } else if (msg.type === 'ended') {
-      showCallEndStatus('Call ended');
+      remoteCallEnded('Call ended');
     }
   });
 }
 function sendCallSignal(type, extra) {
   const payload = Object.assign({ type }, extra || {});
-  if (dataConn && dataConn.open) { dataConn.send(payload); return; }
-  if (dataConn && !dataConn.open) { dataConn.on('open', () => { try { dataConn.send(payload); } catch(e) {} }); return; }
+  const urgent = (type === 'ended' || type === 'declined');
+  if (dataConn && dataConn.open) {
+    try { dataConn.send(payload); return; } catch(e) { /* fall through to fresh conn */ }
+  }
+  // Existing connection is connecting: queue on it for normal signals.
+  // For ended/declined, or a dead/closed channel, do NOT queue on a
+  // connection that may never open — build a fresh one instead.
+  const dcState = dataConn && dataConn.dataChannel && dataConn.dataChannel.readyState;
+  if (dataConn && !urgent && dcState !== 'closed' && dcState !== 'closing') {
+    const conn = dataConn;
+    conn.on('open', () => { try { conn.send(payload); } catch(e) {} });
+    return;
+  }
   if (diaryPeer && otherPeerId) {
     const conn = diaryPeer.connect(otherPeerId);
-    dataConn = conn; wireDataConn(conn);
-    conn.on('open', () => conn.send(payload));
+    if (!conn) return;
+    if (!dataConn || urgent) { dataConn = conn; wireDataConn(conn); }
+    conn.on('open', () => { try { conn.send(payload); } catch(e) {} });
   }
 }
 function nextCallFacingMode(mode) { return mode === 'environment' ? 'user' : 'environment'; }
@@ -4798,6 +4837,7 @@ function showCallNotHere() {
 // Declined / ended / failed: show the result on the call screen briefly,
 // then close. No popup.
 function showCallEndStatus(text) {
+  stopCallWatchdog();
   stopCallFacingResend();
   if (callState === 'idle' || callState === 'ending') return;
   callState = 'ending'; // set before closing so close handlers stay quiet
@@ -4808,6 +4848,7 @@ function showCallEndStatus(text) {
   try { if (incomingMediaCall) incomingMediaCall.close(); } catch(e) {}
   try { if (mediaCall) mediaCall.close(); } catch(e) {}
   incomingMediaCall = null; mediaCall = null;
+  scheduleDataConnClose(300);
   stopCallMic();
   stopCallRemoteAudio();
   showCallOverlay(text);
@@ -4878,7 +4919,7 @@ function onIncomingCall(call) {
     navigator.vibrate([400, 200, 400, 200, 400]);
     vibrateInt = setInterval(() => navigator.vibrate([400, 200, 400]), 1600);
   }
-  call.on('close', () => { if (callState === 'ringing') showCallEndStatus('Call ended'); });
+  call.on('close', () => remoteCallEnded('Call ended'));
 }
 async function acceptDiaryCall() {
   if (!incomingMediaCall) return;
@@ -4928,15 +4969,58 @@ function tuneCallVideoQuality() {
     });
   } catch(e) {}
 }
+function checkRemoteTracksEnded(stream) {
+  if (!stream || callState === 'idle' || callState === 'ending') return;
+  const tracks = stream.getTracks();
+  const audio = stream.getAudioTracks();
+  const audioEnded = audio.length > 0 && audio.every(t => t.readyState === 'ended');
+  const allEnded = tracks.length > 0 && tracks.every(t => t.readyState === 'ended');
+  if (audioEnded || allEnded) remoteCallEnded('Call ended');
+}
+function startCallWatchdog(call, stream) {
+  stopCallWatchdog();
+  callWatchdogInt = setInterval(() => {
+    if (callState !== 'connected' && callState !== 'calling') { stopCallWatchdog(); return; }
+    try {
+      const pc = call && call.peerConnection;
+      if (pc && (pc.iceConnectionState === 'failed' || pc.iceConnectionState === 'closed' ||
+                 pc.connectionState === 'failed' || pc.connectionState === 'closed')) {
+        remoteCallEnded('Call ended');
+        return;
+      }
+    } catch(e) {}
+    checkRemoteTracksEnded(stream);
+  }, 2000);
+}
 function wireMediaCall(call) {
   tuneCallVideoQuality();
   try {
     const pc = call.peerConnection;
     if (pc) {
       const retune = () => tuneCallVideoQuality();
-      pc.addEventListener('iceconnectionstatechange', retune);
-      pc.addEventListener('connectionstatechange', retune);
       pc.addEventListener('signalingstatechange', retune);
+      // Hang-up propagation backstop: with a TURN relay the PeerJS 'close'
+      // event can lag or never fire, so watch the connection itself.
+      // failed/closed = over now; disconnected = over if still dead after
+      // 3s (brief network blips recover inside that window).
+      let iceDeadTimer = null;
+      const checkConnState = () => {
+        retune();
+        const ice = pc.iceConnectionState, cs = pc.connectionState;
+        if (ice === 'failed' || ice === 'closed' || cs === 'failed' || cs === 'closed') {
+          if (iceDeadTimer) { clearTimeout(iceDeadTimer); iceDeadTimer = null; }
+          remoteCallEnded('Call ended');
+        } else if (ice === 'disconnected' || cs === 'disconnected') {
+          if (!iceDeadTimer) iceDeadTimer = setTimeout(() => {
+            iceDeadTimer = null;
+            if (pc.iceConnectionState === 'disconnected' || pc.iceConnectionState === 'failed' ||
+                pc.connectionState === 'disconnected' || pc.connectionState === 'failed')
+              remoteCallEnded('Call ended');
+          }, 3000);
+        } else if (iceDeadTimer) { clearTimeout(iceDeadTimer); iceDeadTimer = null; }
+      };
+      pc.addEventListener('iceconnectionstatechange', checkConnState);
+      pc.addEventListener('connectionstatechange', checkConnState);
     }
   } catch(e) {}
   call.on('stream', stream => {
@@ -4948,8 +5032,17 @@ function wireMediaCall(call) {
     stream.getVideoTracks().forEach(t => {
       t.onmute = updateCallVideoUI;
       t.onunmute = updateCallVideoUI;
-      t.onended = updateCallVideoUI;
+      t.onended = () => { updateCallVideoUI(); checkRemoteTracksEnded(stream); };
     });
+    // Remote audio track ending = other side hung up (or their mic died):
+    // end this side too instead of talking to silence.
+    stream.getAudioTracks().forEach(t => {
+      t.onended = () => checkRemoteTracksEnded(stream);
+    });
+    try {
+      stream.onremovetrack = () => checkRemoteTracksEnded(stream);
+    } catch(e) {}
+    startCallWatchdog(call, stream);
     callState = 'connected';
     document.getElementById('call-status').textContent = 'Connected';
     setCallButtons('connected');
@@ -4962,9 +5055,7 @@ function wireMediaCall(call) {
       startCallFacingResend();
     }
   });
-  call.on('close', () => {
-    if (callState === 'connected' || callState === 'calling') showCallEndStatus('Call ended');
-  });
+  call.on('close', () => remoteCallEnded('Call ended'));
   call.on('error', () => { showCallEndStatus('Call could not connect'); });
 }
 function toggleCallMute() {
@@ -4977,8 +5068,18 @@ function toggleCallMute() {
 function endDiaryCall(notify) {
   sendPushToLeaf('call_end');
   bridgeStopVibration();
-  if (callState === 'ringing' && notify) sendCallSignal('declined');
-  else if (notify && (callState === 'calling' || callState === 'connected')) sendCallSignal('ended');
+  const signal = !notify ? null
+    : callState === 'ringing' ? 'declined'
+    : (callState === 'calling' || callState === 'connected') ? 'ended' : null;
+  if (signal) {
+    sendCallSignal(signal);
+    // Repeat once shortly after: if the first send raced a half-open
+    // channel, the second lands. Duplicate is harmless (remote guards
+    // idle/ending). resetCallUI closes the channel after 800ms, so both
+    // sends flush before it closes; media call closes in resetCallUI.
+    const conn = dataConn;
+    setTimeout(() => { try { if (conn && conn.open) conn.send({ type: signal }); } catch(e) {} }, 250);
+  }
   resetCallUI('idle');
 }
 function minimizeCall() {
@@ -5010,6 +5111,7 @@ function stopCallVibrate() {
   if (navigator.vibrate) navigator.vibrate(0);
 }
 function resetCallUI(state) {
+  stopCallWatchdog();
   sendPushToLeaf('call_end');
   bridgeCallActive(false);
   callSpeakerOn = false;
@@ -5021,6 +5123,7 @@ function resetCallUI(state) {
   try { if (incomingMediaCall) incomingMediaCall.close(); } catch(e) {}
   try { if (mediaCall) mediaCall.close(); } catch(e) {}
   incomingMediaCall = null; mediaCall = null;
+  scheduleDataConnClose(800); // let any queued ended/declined flush first
   callMuted = false;
   callAudioOff = false; // next call starts with sound on
   callType = 'voice';
