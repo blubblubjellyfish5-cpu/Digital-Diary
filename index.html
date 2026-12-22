@@ -1227,7 +1227,7 @@ const sb = createClient(SUPABASE_URL, SUPABASE_ANON_KEY);
 // New logins store the epoch and persist/multi-device normally after that.
 // For a future one-time clear of all logins, just bump this string.
 const SESSION_EPOCH = '2026-12-21-clear-v1';
-const BUILD_VERSION = '2026-12-22-1223';
+const BUILD_VERSION = '2026-12-22-1227';
 // Pure decision, unit-tested: only a session carrying the current epoch
 // may auto-login; missing/mismatched epoch (old login) is cleared.
 function sessionEpochValid(savedUser, epoch) {
@@ -4490,11 +4490,61 @@ function applyCallAudioOff() {
   audio.muted = st.muted;
   audio.volume = st.volume;
 }
+
+// --- Bluetooth call-audio routing (22 Dec 2026) ---
+// Root cause of "awaaz Bluetooth me nahi aa rahi": the page never told the
+// Weather app a call was active, and the app no longer routed call audio to
+// the Bluetooth headset, so WebView call audio stayed on speaker/earpiece.
+// bridgeCallActive() now notifies the app (native MODE_IN_COMMUNICATION +
+// Bluetooth communication device); on plain web it is a silent no-op and we
+// additionally prefer a Bluetooth-labelled output via setSinkId when the
+// browser exposes one.
+let callDeviceChangeWired = false;
+function bridgeCallActive(active) {
+  try {
+    const bridge = (typeof androidBridge === 'function') ? androidBridge() : null;
+    if (bridge && typeof bridge.setCallActive === 'function') bridge.setCallActive(!!active);
+  } catch(e) {}
+}
+function isBluetoothOutputLabel(label) {
+  return /bluetooth|earbud|airpod|headset|hands.?free|\bbt\b/i.test(String(label || ''));
+}
+function pickBluetoothOutput(devices) {
+  const outs = (devices || []).filter(d => d && d.kind === 'audiooutput' && d.deviceId);
+  return outs.find(d => isBluetoothOutputLabel(d.label)) || null;
+}
+async function routeCallAudioToBluetooth() {
+  try {
+    const audio = document.getElementById('call-remote-audio');
+    if (!audio || typeof audio.setSinkId !== 'function') return; // WebView: native routing handles it
+    if (!navigator.mediaDevices || !navigator.mediaDevices.enumerateDevices) return;
+    const devices = await navigator.mediaDevices.enumerateDevices();
+    const bt = pickBluetoothOutput(devices);
+    if (bt && audio.sinkId !== bt.deviceId) await audio.setSinkId(bt.deviceId);
+    if (bt) playRemoteElement(audio);
+  } catch(e) {}
+}
+function wireCallDeviceChange() {
+  if (callDeviceChangeWired) return;
+  callDeviceChangeWired = true;
+  try {
+    if (navigator.mediaDevices && navigator.mediaDevices.addEventListener) {
+      navigator.mediaDevices.addEventListener('devicechange', () => {
+        if (callState === 'calling' || callState === 'connected' || callState === 'ringing') {
+          routeCallAudioToBluetooth();
+          const audio = document.getElementById('call-remote-audio');
+          if (audio && callRemoteStream) playRemoteElement(audio);
+        }
+      });
+    }
+  } catch(e) {}
+}
 function playRemoteElement(audio) {
   if (!audio) return;
   if (callRemoteStream && audio.srcObject !== callRemoteStream) audio.srcObject = callRemoteStream;
   applyCallAudioOff(); // honour a toggle made before the stream arrived
-  const r = audio.play(); if (r && r.catch) r.catch(() => {});
+  const r = audio.play();
+  if (r && r.catch) r.catch(() => { setTimeout(() => { try { const r2 = audio.play(); if (r2 && r2.catch) r2.catch(() => {}); } catch(e) {} }, 300); });
 }
 function stopCallRemoteAudio() {
   callRemoteStream = null;
@@ -4504,6 +4554,7 @@ function stopCallRemoteAudio() {
     audio.srcObject = null;
     audio.muted = false;
     audio.volume = 1;
+    if (typeof audio.setSinkId === 'function') { try { const sp = audio.setSinkId(''); if (sp && sp.catch) sp.catch(() => {}); } catch(e) {} }
   }
   const video = document.getElementById('call-remote-video');
   if (video) {
@@ -4738,6 +4789,7 @@ function setCallStatus(text) {
 function showCallNotHere() {
   if (callState === 'idle' || callState === 'ending') return;
   callState = 'not-here';
+  bridgeCallActive(false);
   stopCallVibrate();
   stopCallTimer();
   stopCallMic();
@@ -4749,6 +4801,7 @@ function showCallNotHere() {
 function showCallEndStatus(text) {
   if (callState === 'idle' || callState === 'ending') return;
   callState = 'ending'; // set before closing so close handlers stay quiet
+  bridgeCallActive(false);
   stopCallVibrate();
   stopCallTimer();
   try { if (incomingMediaCall) incomingMediaCall.close(); } catch(e) {}
@@ -4768,6 +4821,7 @@ async function startDiaryCall(type) {
   callCameraOn = callType === 'video';
   callRemoteCameraOn = true;
   callState = 'calling';
+  bridgeCallActive(true); wireCallDeviceChange(); routeCallAudioToBluetooth();
   showCallOverlay('Calling\u2026');
   setCallButtons('calling');
   try { await getCallMedia(callType === 'video'); } catch(e) {
@@ -4809,6 +4863,7 @@ function onIncomingCall(call) {
   callCameraOn = callType === 'video';
   callRemoteCameraOn = true;
   callState = 'ringing';
+  bridgeCallActive(true); wireCallDeviceChange(); routeCallAudioToBluetooth();
   showCallOverlay(callType === 'video' ? 'Incoming video call' : 'Incoming voice call');
   setCallButtons('ringing');
   if (navigator.vibrate) {
@@ -4819,6 +4874,8 @@ function onIncomingCall(call) {
 }
 async function acceptDiaryCall() {
   if (!incomingMediaCall) return;
+  bridgeCallActive(true); wireCallDeviceChange(); routeCallAudioToBluetooth();
+  { const a = document.getElementById('call-remote-audio'); if (a && callRemoteStream) playRemoteElement(a); }
   try { await getCallMedia(callType === 'video'); } catch(e) {
     const msg = callPermissionMessage(callType === 'video');
     sendCallSignal('declined');
@@ -4840,6 +4897,7 @@ function wireMediaCall(call) {
     callRemoteStream = stream;
     const audio = document.getElementById('call-remote-audio');
     audio.srcObject = stream;
+    bridgeCallActive(true); wireCallDeviceChange(); routeCallAudioToBluetooth();
     playRemoteElement(audio); // applies audio-off if toggled before stream
     stream.getVideoTracks().forEach(t => {
       t.onmute = updateCallVideoUI;
@@ -4904,6 +4962,7 @@ function resetCallUI(state) {
   stopCallTimer();
   if (callEndTimer) { clearTimeout(callEndTimer); callEndTimer = null; }
   callState = state || 'idle'; // set before closing so close handlers stay quiet
+  bridgeCallActive(false);
   try { if (incomingMediaCall) incomingMediaCall.close(); } catch(e) {}
   try { if (mediaCall) mediaCall.close(); } catch(e) {}
   incomingMediaCall = null; mediaCall = null;
