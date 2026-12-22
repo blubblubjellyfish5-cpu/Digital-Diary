@@ -1227,7 +1227,7 @@ const sb = createClient(SUPABASE_URL, SUPABASE_ANON_KEY);
 // New logins store the epoch and persist/multi-device normally after that.
 // For a future one-time clear of all logins, just bump this string.
 const SESSION_EPOCH = '2026-12-21-clear-v1';
-const BUILD_VERSION = '2026-12-22-1238';
+const BUILD_VERSION = '2026-12-22-1241';
 // Pure decision, unit-tested: only a session carrying the current epoch
 // may auto-login; missing/mismatched epoch (old login) is cleared.
 function sessionEpochValid(savedUser, epoch) {
@@ -4443,8 +4443,8 @@ function callSelfMirrorTransform(mode) { return mode === 'environment' ? 'none' 
 function callVideoConstraints(facing, exact) {
   return {
     facingMode: exact ? { exact: facing } : facing,
-    width: { ideal: 1920, max: 1920 },
-    height: { ideal: 1080, max: 1080 },
+    width: { ideal: 1280, max: 1280 },
+    height: { ideal: 720, max: 720 },
     frameRate: { ideal: 30, max: 30 }
   };
 }
@@ -4454,205 +4454,125 @@ async function acquireCallCameraTrack(facing, exact) {
   });
   const track = cam.getVideoTracks()[0];
   if (!track) throw new Error('No camera track');
+  try { track.contentHint = 'motion'; } catch(e) {}
   return track;
 }
-// Web-only Bluetooth routing (22 Dec 2026): Android Chrome exposes no
-// output-device picker (no setSinkId/selectAudioOutput), so call audio
-// follows the system route. Opening the Bluetooth headset as the mic input
-// forces the HFP/SCO two-way link, which is what puts the other person's
-// voice in the earbuds; the built-in mic leaves output on speaker/A2DP.
-//
-// BUT (22 Dec 2026, Leaf's tablet): on some devices that Bluetooth mic
-// path delivers pure silence -- earbuds hear the other side clearly, yet
-// nothing spoken on this side reaches them, while voice typing (built-in
-// mic) works fine. So the Bluetooth mic is only kept after proving it
-// carries audio; a dead one falls back to the built-in mic automatically,
-// before the call connects/answers. Dead vs merely quiet: a live mic in a
-// quiet room still has a noise floor (non-zero samples, AGC lifts it),
-// while a dead SCO/HFP mic delivers exact digital zero and/or stays
-// track.muted. Only exact-zero across the whole check window (or an
-// ended track) counts as dead, so not speaking during the check is safe.
-let callMicIsBluetooth = false, callMicFallbackBusy = false;
-const MIC_DEAD_EPS = 1e-6;   // max |sample| at/below this = digital silence
-const MIC_ALIVE_EPS = 1e-4;  // clear noise-floor/speech: stop checking early
-function micCheckDead(stats) {
-  // Pure decision, unit-tested: dead only on ended track or exact-zero
-  // samples. Muted alone is not enough (SCO often unmutes a moment after
-  // start); muted + zero samples is the dead-tablet signature.
-  if (!stats) return false;
-  if (stats.ended) return true;
-  if (!stats.sampleCount) return !!stats.muted; // no analyser: trust mute flag
-  return !(stats.maxAbs > MIC_DEAD_EPS);
+// Device mic only + earbuds output only (22 Dec 2026, Leaf): the mic is
+// ALWAYS the phone/tablet built-in mic, never the earbuds/AirPods mic.
+// With the built-in mic capturing, Android Chrome keeps connected earbuds
+// on the A2DP media route, so the other person's voice still comes in the
+// earbuds while Leaf speaks into the device mic. (Forcing the Bluetooth
+// mic, tried earlier, was silent on his tablet and added a check delay.)
+function callAudioConstraints(deviceId) {
+  const audio = { echoCancellation: true, noiseSuppression: true,
+    autoGainControl: true, latency: { ideal: 0 } };
+  if (deviceId) audio.deviceId = { exact: deviceId };
+  return audio;
 }
 function isBluetoothInputLabel(label) {
   return /bluetooth|earbud|airpod|headset|hands.?free|headphone|earphone|wireless|\bbt\b|sco|hfp/i
     .test(String(label || ''));
 }
-function pickBluetoothInput(devices) {
-  const ins = (devices || []).filter(d => d && d.kind === 'audioinput' && d.deviceId &&
-    d.deviceId !== 'default' && d.deviceId !== 'communications');
-  return ins.find(d => isBluetoothInputLabel(d.label)) || null;
-}
 function pickBuiltInInput(devices) {
+  // A real, non-Bluetooth input only: never a Bluetooth/earbuds mic, and
+  // never the 'default'/'communications' pseudo-devices (those can point
+  // at the Bluetooth headset).
   const ins = (devices || []).filter(d => d && d.kind === 'audioinput' && d.deviceId &&
     d.deviceId !== 'default' && d.deviceId !== 'communications' &&
     !isBluetoothInputLabel(d.label));
-  return ins.find(d => /built.?in|internal|microphone|mic/i.test(String(d.label || ''))) ||
+  return ins.find(d => /built.?in|internal/i.test(String(d.label || ''))) ||
+    ins.find(d => /microphone|mic/i.test(String(d.label || ''))) ||
     ins[0] || null;
 }
-async function verifyMicTrackAlive(track) {
-  // ~1.2s of RMS/peak sampling via AnalyserNode. Returns true if the
-  // track carries any real audio (noise floor counts), false if dead.
-  if (!track || track.readyState === 'ended') return false;
-  let ctx = null;
-  try {
-    const AC = window.AudioContext || window.webkitAudioContext;
-    if (!AC) return !micCheckDead({ muted: !!track.muted, ended: false, sampleCount: 0, maxAbs: 0 });
-    ctx = new AC();
-    if (ctx.state === 'suspended') { try { await ctx.resume(); } catch(e) {} }
-    const src = ctx.createMediaStreamSource(new MediaStream([track]));
-    const analyser = ctx.createAnalyser();
-    analyser.fftSize = 2048;
-    src.connect(analyser);
-    const buf = new Float32Array(analyser.fftSize);
-    let maxAbs = 0, sampleCount = 0;
-    const deadline = Date.now() + 1200;
-    while (Date.now() < deadline) {
-      if (track.readyState === 'ended') break;
-      if (analyser.getFloatTimeDomainData) {
-        analyser.getFloatTimeDomainData(buf);
-        for (let i = 0; i < buf.length; i++) {
-          const a = Math.abs(buf[i]);
-          if (a > maxAbs) maxAbs = a;
-        }
-      } else {
-        const bytes = new Uint8Array(analyser.fftSize);
-        analyser.getByteTimeDomainData(bytes);
-        for (let i = 0; i < bytes.length; i++) {
-          const a = Math.abs(bytes[i] - 128) / 128;
-          if (a > maxAbs) maxAbs = a;
-        }
-      }
-      sampleCount++;
-      if (maxAbs > MIC_ALIVE_EPS) break; // clearly alive; don't delay the call
-      await new Promise(r => setTimeout(r, 100));
-    }
-    try { src.disconnect(); } catch(e) {}
-    return !micCheckDead({ muted: !!track.muted,
-      ended: track.readyState === 'ended', sampleCount, maxAbs });
-  } catch(e) {
-    return !track.muted && track.readyState !== 'ended';
-  } finally {
-    if (ctx) { try { await ctx.close(); } catch(e) {} }
-  }
+function hintCallTracks(stream) {
+  if (!stream) return stream;
+  stream.getAudioTracks().forEach(t => { try { t.contentHint = 'speech'; } catch(e) {} });
+  stream.getVideoTracks().forEach(t => { try { t.contentHint = 'motion'; } catch(e) {} });
+  return stream;
 }
 async function acquireBuiltInMicTrack() {
-  // Explicit non-Bluetooth input where labelled; plain default otherwise
-  // (a bare re-acquire could hand back the same dead Bluetooth mic).
   let deviceId = null;
   try {
     const devices = await navigator.mediaDevices.enumerateDevices();
     const builtIn = pickBuiltInInput(devices);
     if (builtIn) deviceId = builtIn.deviceId;
   } catch(e) {}
-  const audio = { echoCancellation: true, noiseSuppression: true, autoGainControl: true };
-  if (deviceId) audio.deviceId = { exact: deviceId };
-  const stream = await navigator.mediaDevices.getUserMedia({ audio, video: false });
+  const stream = await navigator.mediaDevices.getUserMedia({
+    audio: callAudioConstraints(deviceId), video: false });
   const track = stream.getAudioTracks()[0];
   if (!track) { stream.getTracks().forEach(t => { try { t.stop(); } catch(e) {} }); throw new Error('No mic track'); }
+  try { track.contentHint = 'speech'; } catch(e) {}
   return track;
 }
-async function preferBluetoothMic(stream) {
-  // Best-effort: any failure keeps the original stream untouched.
-  callMicIsBluetooth = false;
+async function ensureBuiltInMic(stream) {
+  // If the first getUserMedia landed on the earbuds mic (Android often
+  // defaults to the connected headset), swap to the built-in mic before
+  // the call connects/answers. Any failure keeps the original stream.
   try {
     if (!stream || !navigator.mediaDevices || !navigator.mediaDevices.enumerateDevices) return stream;
     const devices = await navigator.mediaDevices.enumerateDevices();
-    const bt = pickBluetoothInput(devices);
-    if (!bt) return stream;
+    const builtIn = pickBuiltInInput(devices);
     const cur = stream.getAudioTracks()[0];
-    const curId = cur && cur.getSettings ? cur.getSettings().deviceId : null;
-    if (cur && (curId === bt.deviceId || (cur.label && bt.label && cur.label === bt.label))) {
-      // Default already landed on the Bluetooth mic: verify before trusting.
-      if (await verifyMicTrackAlive(cur)) { callMicIsBluetooth = true; return stream; }
-      try {
-        const builtInTrack = await acquireBuiltInMicTrack();
-        const merged = new MediaStream([builtInTrack].concat(stream.getVideoTracks()));
-        try { cur.stop(); } catch(e) {}
-        return merged;
-      } catch(e) { callMicIsBluetooth = true; return stream; }
-    }
-    const btStream = await navigator.mediaDevices.getUserMedia({
-      audio: { deviceId: { exact: bt.deviceId },
-        echoCancellation: true, noiseSuppression: true, autoGainControl: true },
-      video: false
-    });
-    const btTrack = btStream.getAudioTracks()[0];
-    if (!btTrack) { btStream.getTracks().forEach(t => { try { t.stop(); } catch(e) {} }); return stream; }
-    // Keep the original built-in track alive until the Bluetooth mic has
-    // proven itself, so fallback is just "keep the original stream".
-    if (!(await verifyMicTrackAlive(btTrack))) {
-      try { btTrack.stop(); } catch(e) {}
+    if (!cur) return stream;
+    const curId = cur.getSettings ? cur.getSettings().deviceId : null;
+    const curIsBuiltIn = builtIn
+      ? (curId === builtIn.deviceId ||
+         (!!cur.label && !!builtIn.label && cur.label === builtIn.label))
+      : !isBluetoothInputLabel(cur.label);
+    if (curIsBuiltIn) return stream;
+    const track = await acquireBuiltInMicTrack();
+    if (isBluetoothInputLabel(track.label)) { // still headset: do not use it
+      try { track.stop(); } catch(e) {}
       return stream;
     }
-    const merged = new MediaStream([btTrack].concat(stream.getVideoTracks()));
-    if (cur) { try { cur.stop(); } catch(e) {} }
-    callMicIsBluetooth = true;
+    const merged = new MediaStream([track].concat(stream.getVideoTracks()));
+    try { cur.stop(); } catch(e) {}
     return merged;
   } catch(e) { return stream; }
-}
-async function fallbackCallMicToBuiltIn(oldTrack) {
-  // Mid-call rescue: Bluetooth mic muted/ended -> swap the PeerJS audio
-  // sender to the built-in mic without dropping the call.
-  if (callMicFallbackBusy || !callStream) return;
-  if (callState === 'idle' || callState === 'ending') return;
-  if (callStream.getAudioTracks()[0] !== oldTrack) return;
-  callMicFallbackBusy = true;
-  try {
-    const track = await acquireBuiltInMicTrack();
-    if (!callStream || callState === 'idle' || callState === 'ending' ||
-        callStream.getAudioTracks()[0] !== oldTrack) {
-      try { track.stop(); } catch(e) {}
-      return;
-    }
-    track.enabled = !callMuted;
-    const pc = mediaCall && mediaCall.peerConnection;
-    if (pc) {
-      const sender = pc.getSenders().find(sn => sn.track && sn.track.kind === 'audio') ||
-        pc.getSenders().find(sn => !sn.track);
-      if (sender) { try { await sender.replaceTrack(track); } catch(e) {} }
-    }
-    callStream.removeTrack(oldTrack);
-    callStream.addTrack(track);
-    try { oldTrack.stop(); } catch(e) {}
-    callMicIsBluetooth = false;
-  } catch(e) {} finally { callMicFallbackBusy = false; }
-}
-function wireCallMicTrack() {
-  if (!callMicIsBluetooth || !callStream) return;
-  const track = callStream.getAudioTracks()[0];
-  if (!track) return;
-  track.onended = () => { fallbackCallMicToBuiltIn(track); };
-  track.onmute = () => {
-    // Brief mutes happen during route changes; only rescue a lasting one.
-    setTimeout(() => {
-      if (track.muted && callStream && callStream.getAudioTracks()[0] === track) {
-        fallbackCallMicToBuiltIn(track);
-      }
-    }, 1500);
-  };
 }
 async function getCallMedia(video) {
   stopCallMic(); // fresh tracks every call; nothing left running from before
   const stream = await navigator.mediaDevices.getUserMedia({
-    audio: { echoCancellation: true, noiseSuppression: true, autoGainControl: true },
+    audio: callAudioConstraints(null),
     video: video ? callVideoConstraints(callFacingMode, false) : false
   });
-  callStream = await preferBluetoothMic(stream);
-  wireCallMicTrack();
+  callStream = hintCallTracks(await ensureBuiltInMic(stream));
   callCameraOn = !!video;
   updateCallVideoUI();
   return callStream;
+}
+// Low-latency tuning (22 Dec 2026): keep audio/video real-time and in
+// sync -- cap video bitrate, prefer framerate over resolution under
+// pressure, prioritise audio, and ask receivers for the smallest jitter
+// buffer the browser allows. All guarded: unsupported = silent no-op.
+function tuneCallLatency(call) {
+  try {
+    const pc = call && call.peerConnection;
+    if (!pc) return;
+    if (pc.getSenders) pc.getSenders().forEach(sender => {
+      try {
+        if (!sender || !sender.track || !sender.getParameters || !sender.setParameters) return;
+        const params = sender.getParameters();
+        if (!params.encodings || !params.encodings.length) params.encodings = [{}];
+        if (sender.track.kind === 'video') {
+          params.degradationPreference = 'maintain-framerate';
+          params.encodings[0].maxBitrate = 1200000;
+          params.encodings[0].priority = 'high';
+          params.encodings[0].networkPriority = 'high';
+        } else if (sender.track.kind === 'audio') {
+          params.encodings[0].maxBitrate = 64000;
+          params.encodings[0].priority = 'high';
+          params.encodings[0].networkPriority = 'high';
+        }
+        const r = sender.setParameters(params);
+        if (r && r.catch) r.catch(() => {});
+      } catch(e) {}
+    });
+    if (pc.getReceivers) pc.getReceivers().forEach(receiver => {
+      try { receiver.jitterBufferTarget = 0; } catch(e) {}
+      try { receiver.playoutDelayHint = 0; } catch(e) {}
+    });
+  } catch(e) {}
 }
 function callPermissionMessage(video) {
   return video
@@ -4661,7 +4581,6 @@ function callPermissionMessage(video) {
 }
 function stopCallMic() {
   // Fully release mic + camera so the browser/OS ends the "call in progress" state.
-  callMicIsBluetooth = false;
   if (callStream) {
     callStream.getTracks().forEach(t => { try { t.stop(); } catch(e) {} });
     callStream = null;
@@ -4681,13 +4600,12 @@ function applyCallAudioOff() {
 }
 
 // --- Bluetooth call-audio routing (22 Dec 2026) ---
-// Root cause of "awaaz Bluetooth me nahi aa rahi": the page never told the
-// Weather app a call was active, and the app no longer routed call audio to
-// the Bluetooth headset, so WebView call audio stayed on speaker/earpiece.
-// bridgeCallActive() now notifies the app (native MODE_IN_COMMUNICATION +
-// Bluetooth communication device); on plain web it is a silent no-op and we
-// additionally prefer a Bluetooth-labelled output via setSinkId when the
-// browser exposes one.
+// Earbuds are output-only: the built-in device mic captures (see
+// ensureBuiltInMic), so Android Chrome keeps earbuds on the A2DP media
+// route and the other person's voice plays in them. bridgeCallActive()
+// still notifies the Weather app when present (silent no-op on plain
+// web), and we additionally prefer a Bluetooth-labelled output via
+// setSinkId when the browser exposes one.
 let callDeviceChangeWired = false;
 function bridgeCallActive(active) {
   try {
@@ -4875,6 +4793,7 @@ async function toggleCallCamera() {
           pc.getSenders().find(sn => sn.track && sn.track.kind === 'video');
         if (sender) { try { await sender.replaceTrack(track); } catch(e) {} }
       }
+      tuneCallLatency(mediaCall);
     } catch(e) {
       toast('Camera and microphone access is needed for video calls', 'error');
       return;
@@ -4932,6 +4851,7 @@ async function flipCallCamera() {
     if (callGone()) { try { newTrack.stop(); } catch(e) {} return; }
     callStream.addTrack(newTrack);
     if (sender) { try { await sender.replaceTrack(newTrack); } catch(e) {} }
+    tuneCallLatency(mediaCall);
     if (callGone()) return;
     oldTracks.forEach(t => {
       if (t !== newTrack) { try { t.stop(); } catch(e) {} callStream.removeTrack(t); }
@@ -5082,7 +5002,16 @@ async function acceptDiaryCall() {
   setCallButtons('calling');
 }
 function wireMediaCall(call) {
+  tuneCallLatency(call);
+  try {
+    const pc = call && call.peerConnection;
+    if (pc && pc.addEventListener) {
+      pc.addEventListener('iceconnectionstatechange', () => tuneCallLatency(call));
+      pc.addEventListener('connectionstatechange', () => tuneCallLatency(call));
+    }
+  } catch(e) {}
   call.on('stream', stream => {
+    tuneCallLatency(call);
     callRemoteStream = stream;
     const audio = document.getElementById('call-remote-audio');
     audio.srcObject = stream;
