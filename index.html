@@ -1225,7 +1225,7 @@ const sb = createClient(SUPABASE_URL, SUPABASE_ANON_KEY);
 // New logins store the epoch and persist/multi-device normally after that.
 // For a future one-time clear of all logins, just bump this string.
 const SESSION_EPOCH = '2026-12-21-clear-v1';
-const BUILD_VERSION = '2026-12-22-1524';
+const BUILD_VERSION = '2026-12-22-1526';
 // Pure decision, unit-tested: only a session carrying the current epoch
 // may auto-login; missing/mismatched epoch (old login) is cleared.
 function sessionEpochValid(savedUser, epoch) {
@@ -4356,25 +4356,47 @@ async function fetchOtherCallPresence() {
     return parseCallPresence(await res.text());
   } catch(e) { return null; }
 }
-function createDiaryPeer(retriesLeft) {
+// Cross-network calls: STUN finds the public route; TURN relays carry
+// media when both sides are behind strict NAT / different networks
+// (without TURN, calls often only connect on the same WiFi).
+// OpenRelay's old static username/credential is stale. Current documented
+// free scheme is coturn REST static-auth: username '<expiryUnix>:diary',
+// credential base64(HMAC-SHA1(shared secret, username)), 24h expiry.
+async function diaryIceServers() {
+  const servers = [
+    { urls: 'stun:stun.l.google.com:19302' },
+    { urls: 'stun:stun1.l.google.com:19302' }
+  ];
+  try {
+    if (!window.crypto || !crypto.subtle) throw new Error('no subtle');
+    const username = Math.floor(Date.now() / 1000 + 24 * 60 * 60) + ':diary';
+    const key = await crypto.subtle.importKey('raw',
+      new TextEncoder().encode('openrelayprojectsecret'),
+      { name: 'HMAC', hash: 'SHA-1' }, false, ['sign']);
+    const sig = await crypto.subtle.sign('HMAC', key,
+      new TextEncoder().encode(username));
+    const credential = btoa(String.fromCharCode.apply(null, new Uint8Array(sig)));
+    servers.push(
+      { urls: 'turn:staticauth.openrelay.metered.ca:80', username, credential },
+      { urls: 'turn:staticauth.openrelay.metered.ca:443', username, credential },
+      { urls: 'turns:staticauth.openrelay.metered.ca:443?transport=tcp', username, credential }
+    );
+  } catch(e) { /* fall through to legacy entries below */ }
+  // Legacy OpenRelay entries kept as extra fallback only.
+  servers.push(
+    { urls: 'turn:openrelay.metered.ca:80', username: 'openrelayproject', credential: 'openrelayproject' },
+    { urls: 'turn:openrelay.metered.ca:443', username: 'openrelayproject', credential: 'openrelayproject' },
+    { urls: 'turns:openrelay.metered.ca:443', username: 'openrelayproject', credential: 'openrelayproject' }
+  );
+  return servers;
+}
+function createDiaryPeer(retriesLeft, iceServers) {
   myPeerId = makeCallPeerId();
   diaryPeerReady = false;
   if (diaryPeer) { try { diaryPeer.destroy(); } catch(e) {} }
-  // Cross-network calls: STUN finds the public route; free TURN relays
-  // carry media when both sides are behind strict NAT / different networks
-  // (without TURN, calls often only connect on the same WiFi).
   diaryPeer = new Peer(myPeerId, {
     debug: 0,
-    config: {
-      iceTransportPolicy: 'all',
-      iceServers: [
-        { urls: 'stun:stun.l.google.com:19302' },
-        { urls: 'stun:stun1.l.google.com:19302' },
-        { urls: 'turn:openrelay.metered.ca:80', username: 'openrelayproject', credential: 'openrelayproject' },
-        { urls: 'turn:openrelay.metered.ca:443', username: 'openrelayproject', credential: 'openrelayproject' },
-        { urls: 'turns:openrelay.metered.ca:443', username: 'openrelayproject', credential: 'openrelayproject' }
-      ]
-    }
+    config: { iceTransportPolicy: 'all', iceServers }
   });
   diaryPeer.on('open', () => { diaryPeerReady = true; startCallPresence(); });
   diaryPeer.on('call', onIncomingCall);
@@ -4385,7 +4407,7 @@ function createDiaryPeer(retriesLeft) {
   });
   diaryPeer.on('error', err => {
     if (err.type === 'unavailable-id' && retriesLeft > 0) {
-      createDiaryPeer(retriesLeft - 1); // fresh random suffix, try again
+      createDiaryPeer(retriesLeft - 1, iceServers); // fresh random suffix, try again
     } else if (err.type === 'peer-unavailable' && callState === 'calling') {
       showCallNotHere();
     }
@@ -4405,7 +4427,11 @@ async function setupDiaryCall() {
   callPeerBase = 'diarycall-' + (await shaHex('digital-diary:' + pair)).slice(0, 28);
   callPeerUserHash = (await shaHex(currentUser.username)).slice(0, 8);
   callPresencePath = 'presence/' + (await shaHex(currentUser.username)).slice(0, 16) + '.txt';
-  createDiaryPeer(2);
+  const iceServers = await diaryIceServers();
+  // Logout / user switch while credentials were computing: do not create
+  // a peer for the old session.
+  if (!currentUser || callSetupForUser !== currentUser.username) return;
+  createDiaryPeer(2, iceServers);
   } finally { callSetupInFlight = false; }
 }
 // Close the signal channel AFTER a short delay so an 'ended'/'declined'
