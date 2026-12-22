@@ -1227,7 +1227,7 @@ const sb = createClient(SUPABASE_URL, SUPABASE_ANON_KEY);
 // New logins store the epoch and persist/multi-device normally after that.
 // For a future one-time clear of all logins, just bump this string.
 const SESSION_EPOCH = '2026-12-21-clear-v1';
-const BUILD_VERSION = '2026-12-22-1229';
+const BUILD_VERSION = '2026-12-22-1238';
 // Pure decision, unit-tested: only a session carrying the current epoch
 // may auto-login; missing/mismatched epoch (old login) is cleared.
 function sessionEpochValid(savedUser, epoch) {
@@ -4461,6 +4461,29 @@ async function acquireCallCameraTrack(facing, exact) {
 // follows the system route. Opening the Bluetooth headset as the mic input
 // forces the HFP/SCO two-way link, which is what puts the other person's
 // voice in the earbuds; the built-in mic leaves output on speaker/A2DP.
+//
+// BUT (22 Dec 2026, Leaf's tablet): on some devices that Bluetooth mic
+// path delivers pure silence -- earbuds hear the other side clearly, yet
+// nothing spoken on this side reaches them, while voice typing (built-in
+// mic) works fine. So the Bluetooth mic is only kept after proving it
+// carries audio; a dead one falls back to the built-in mic automatically,
+// before the call connects/answers. Dead vs merely quiet: a live mic in a
+// quiet room still has a noise floor (non-zero samples, AGC lifts it),
+// while a dead SCO/HFP mic delivers exact digital zero and/or stays
+// track.muted. Only exact-zero across the whole check window (or an
+// ended track) counts as dead, so not speaking during the check is safe.
+let callMicIsBluetooth = false, callMicFallbackBusy = false;
+const MIC_DEAD_EPS = 1e-6;   // max |sample| at/below this = digital silence
+const MIC_ALIVE_EPS = 1e-4;  // clear noise-floor/speech: stop checking early
+function micCheckDead(stats) {
+  // Pure decision, unit-tested: dead only on ended track or exact-zero
+  // samples. Muted alone is not enough (SCO often unmutes a moment after
+  // start); muted + zero samples is the dead-tablet signature.
+  if (!stats) return false;
+  if (stats.ended) return true;
+  if (!stats.sampleCount) return !!stats.muted; // no analyser: trust mute flag
+  return !(stats.maxAbs > MIC_DEAD_EPS);
+}
 function isBluetoothInputLabel(label) {
   return /bluetooth|earbud|airpod|headset|hands.?free|headphone|earphone|wireless|\bbt\b|sco|hfp/i
     .test(String(label || ''));
@@ -4470,8 +4493,78 @@ function pickBluetoothInput(devices) {
     d.deviceId !== 'default' && d.deviceId !== 'communications');
   return ins.find(d => isBluetoothInputLabel(d.label)) || null;
 }
+function pickBuiltInInput(devices) {
+  const ins = (devices || []).filter(d => d && d.kind === 'audioinput' && d.deviceId &&
+    d.deviceId !== 'default' && d.deviceId !== 'communications' &&
+    !isBluetoothInputLabel(d.label));
+  return ins.find(d => /built.?in|internal|microphone|mic/i.test(String(d.label || ''))) ||
+    ins[0] || null;
+}
+async function verifyMicTrackAlive(track) {
+  // ~1.2s of RMS/peak sampling via AnalyserNode. Returns true if the
+  // track carries any real audio (noise floor counts), false if dead.
+  if (!track || track.readyState === 'ended') return false;
+  let ctx = null;
+  try {
+    const AC = window.AudioContext || window.webkitAudioContext;
+    if (!AC) return !micCheckDead({ muted: !!track.muted, ended: false, sampleCount: 0, maxAbs: 0 });
+    ctx = new AC();
+    if (ctx.state === 'suspended') { try { await ctx.resume(); } catch(e) {} }
+    const src = ctx.createMediaStreamSource(new MediaStream([track]));
+    const analyser = ctx.createAnalyser();
+    analyser.fftSize = 2048;
+    src.connect(analyser);
+    const buf = new Float32Array(analyser.fftSize);
+    let maxAbs = 0, sampleCount = 0;
+    const deadline = Date.now() + 1200;
+    while (Date.now() < deadline) {
+      if (track.readyState === 'ended') break;
+      if (analyser.getFloatTimeDomainData) {
+        analyser.getFloatTimeDomainData(buf);
+        for (let i = 0; i < buf.length; i++) {
+          const a = Math.abs(buf[i]);
+          if (a > maxAbs) maxAbs = a;
+        }
+      } else {
+        const bytes = new Uint8Array(analyser.fftSize);
+        analyser.getByteTimeDomainData(bytes);
+        for (let i = 0; i < bytes.length; i++) {
+          const a = Math.abs(bytes[i] - 128) / 128;
+          if (a > maxAbs) maxAbs = a;
+        }
+      }
+      sampleCount++;
+      if (maxAbs > MIC_ALIVE_EPS) break; // clearly alive; don't delay the call
+      await new Promise(r => setTimeout(r, 100));
+    }
+    try { src.disconnect(); } catch(e) {}
+    return !micCheckDead({ muted: !!track.muted,
+      ended: track.readyState === 'ended', sampleCount, maxAbs });
+  } catch(e) {
+    return !track.muted && track.readyState !== 'ended';
+  } finally {
+    if (ctx) { try { await ctx.close(); } catch(e) {} }
+  }
+}
+async function acquireBuiltInMicTrack() {
+  // Explicit non-Bluetooth input where labelled; plain default otherwise
+  // (a bare re-acquire could hand back the same dead Bluetooth mic).
+  let deviceId = null;
+  try {
+    const devices = await navigator.mediaDevices.enumerateDevices();
+    const builtIn = pickBuiltInInput(devices);
+    if (builtIn) deviceId = builtIn.deviceId;
+  } catch(e) {}
+  const audio = { echoCancellation: true, noiseSuppression: true, autoGainControl: true };
+  if (deviceId) audio.deviceId = { exact: deviceId };
+  const stream = await navigator.mediaDevices.getUserMedia({ audio, video: false });
+  const track = stream.getAudioTracks()[0];
+  if (!track) { stream.getTracks().forEach(t => { try { t.stop(); } catch(e) {} }); throw new Error('No mic track'); }
+  return track;
+}
 async function preferBluetoothMic(stream) {
   // Best-effort: any failure keeps the original stream untouched.
+  callMicIsBluetooth = false;
   try {
     if (!stream || !navigator.mediaDevices || !navigator.mediaDevices.enumerateDevices) return stream;
     const devices = await navigator.mediaDevices.enumerateDevices();
@@ -4479,7 +4572,16 @@ async function preferBluetoothMic(stream) {
     if (!bt) return stream;
     const cur = stream.getAudioTracks()[0];
     const curId = cur && cur.getSettings ? cur.getSettings().deviceId : null;
-    if (cur && (curId === bt.deviceId || (cur.label && bt.label && cur.label === bt.label))) return stream;
+    if (cur && (curId === bt.deviceId || (cur.label && bt.label && cur.label === bt.label))) {
+      // Default already landed on the Bluetooth mic: verify before trusting.
+      if (await verifyMicTrackAlive(cur)) { callMicIsBluetooth = true; return stream; }
+      try {
+        const builtInTrack = await acquireBuiltInMicTrack();
+        const merged = new MediaStream([builtInTrack].concat(stream.getVideoTracks()));
+        try { cur.stop(); } catch(e) {}
+        return merged;
+      } catch(e) { callMicIsBluetooth = true; return stream; }
+    }
     const btStream = await navigator.mediaDevices.getUserMedia({
       audio: { deviceId: { exact: bt.deviceId },
         echoCancellation: true, noiseSuppression: true, autoGainControl: true },
@@ -4487,10 +4589,58 @@ async function preferBluetoothMic(stream) {
     });
     const btTrack = btStream.getAudioTracks()[0];
     if (!btTrack) { btStream.getTracks().forEach(t => { try { t.stop(); } catch(e) {} }); return stream; }
+    // Keep the original built-in track alive until the Bluetooth mic has
+    // proven itself, so fallback is just "keep the original stream".
+    if (!(await verifyMicTrackAlive(btTrack))) {
+      try { btTrack.stop(); } catch(e) {}
+      return stream;
+    }
     const merged = new MediaStream([btTrack].concat(stream.getVideoTracks()));
     if (cur) { try { cur.stop(); } catch(e) {} }
+    callMicIsBluetooth = true;
     return merged;
   } catch(e) { return stream; }
+}
+async function fallbackCallMicToBuiltIn(oldTrack) {
+  // Mid-call rescue: Bluetooth mic muted/ended -> swap the PeerJS audio
+  // sender to the built-in mic without dropping the call.
+  if (callMicFallbackBusy || !callStream) return;
+  if (callState === 'idle' || callState === 'ending') return;
+  if (callStream.getAudioTracks()[0] !== oldTrack) return;
+  callMicFallbackBusy = true;
+  try {
+    const track = await acquireBuiltInMicTrack();
+    if (!callStream || callState === 'idle' || callState === 'ending' ||
+        callStream.getAudioTracks()[0] !== oldTrack) {
+      try { track.stop(); } catch(e) {}
+      return;
+    }
+    track.enabled = !callMuted;
+    const pc = mediaCall && mediaCall.peerConnection;
+    if (pc) {
+      const sender = pc.getSenders().find(sn => sn.track && sn.track.kind === 'audio') ||
+        pc.getSenders().find(sn => !sn.track);
+      if (sender) { try { await sender.replaceTrack(track); } catch(e) {} }
+    }
+    callStream.removeTrack(oldTrack);
+    callStream.addTrack(track);
+    try { oldTrack.stop(); } catch(e) {}
+    callMicIsBluetooth = false;
+  } catch(e) {} finally { callMicFallbackBusy = false; }
+}
+function wireCallMicTrack() {
+  if (!callMicIsBluetooth || !callStream) return;
+  const track = callStream.getAudioTracks()[0];
+  if (!track) return;
+  track.onended = () => { fallbackCallMicToBuiltIn(track); };
+  track.onmute = () => {
+    // Brief mutes happen during route changes; only rescue a lasting one.
+    setTimeout(() => {
+      if (track.muted && callStream && callStream.getAudioTracks()[0] === track) {
+        fallbackCallMicToBuiltIn(track);
+      }
+    }, 1500);
+  };
 }
 async function getCallMedia(video) {
   stopCallMic(); // fresh tracks every call; nothing left running from before
@@ -4499,6 +4649,7 @@ async function getCallMedia(video) {
     video: video ? callVideoConstraints(callFacingMode, false) : false
   });
   callStream = await preferBluetoothMic(stream);
+  wireCallMicTrack();
   callCameraOn = !!video;
   updateCallVideoUI();
   return callStream;
@@ -4510,6 +4661,7 @@ function callPermissionMessage(video) {
 }
 function stopCallMic() {
   // Fully release mic + camera so the browser/OS ends the "call in progress" state.
+  callMicIsBluetooth = false;
   if (callStream) {
     callStream.getTracks().forEach(t => { try { t.stop(); } catch(e) {} });
     callStream = null;
