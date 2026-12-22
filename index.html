@@ -1225,7 +1225,7 @@ const sb = createClient(SUPABASE_URL, SUPABASE_ANON_KEY);
 // New logins store the epoch and persist/multi-device normally after that.
 // For a future one-time clear of all logins, just bump this string.
 const SESSION_EPOCH = '2026-12-21-clear-v1';
-const BUILD_VERSION = '2026-12-22-1328';
+const BUILD_VERSION = '2026-12-22-1336';
 // Pure decision, unit-tested: only a session carrying the current epoch
 // may auto-login; missing/mismatched epoch (old login) is cleared.
 function sessionEpochValid(savedUser, epoch) {
@@ -4443,6 +4443,7 @@ async function acquireCallCameraTrack(facing, exact) {
   });
   const track = cam.getVideoTracks()[0];
   if (!track) throw new Error('No camera track');
+  try { track.contentHint = 'motion'; } catch(e) {}
   return track;
 }
 async function getCallMedia(video) {
@@ -4451,6 +4452,7 @@ async function getCallMedia(video) {
     audio: { echoCancellation: true, noiseSuppression: true, autoGainControl: true },
     video: video ? callVideoConstraints(callFacingMode, false) : false
   });
+  callStream.getVideoTracks().forEach(t => { try { t.contentHint = 'motion'; } catch(e) {} });
   callCameraOn = !!video;
   updateCallVideoUI();
   return callStream;
@@ -4625,6 +4627,7 @@ async function toggleCallCamera() {
         const sender = pc.getSenders().find(sn => !sn.track) ||
           pc.getSenders().find(sn => sn.track && sn.track.kind === 'video');
         if (sender) { try { await sender.replaceTrack(track); } catch(e) {} }
+        tuneCallVideoQuality();
       }
     } catch(e) {
       toast('Camera and microphone access is needed for video calls', 'error');
@@ -4669,6 +4672,7 @@ async function flipCallCamera() {
         if (restored && !callGone()) {
           callStream.addTrack(restored);
           if (sender) { try { await sender.replaceTrack(restored); } catch(err) {} }
+          tuneCallVideoQuality();
         } else {
           if (restored) { try { restored.stop(); } catch(err) {} }
           if (!callGone()) {
@@ -4684,6 +4688,7 @@ async function flipCallCamera() {
     if (callGone()) { try { newTrack.stop(); } catch(e) {} return; }
     callStream.addTrack(newTrack);
     if (sender) { try { await sender.replaceTrack(newTrack); } catch(e) {} }
+    tuneCallVideoQuality();
     if (callGone()) return;
     oldTracks.forEach(t => {
       if (t !== newTrack) { try { t.stop(); } catch(e) {} callStream.removeTrack(t); }
@@ -4843,8 +4848,46 @@ async function acceptDiaryCall() {
   setCallStatus('Connecting\u2026');
   setCallButtons('calling');
 }
+// Video quality: 1080p capture alone is not enough — WebRTC defaults to a
+// low bitrate and downscales resolution under pressure. Raise the video
+// sender ceiling and tell it to protect resolution. Audio untouched.
+function tuneCallVideoQuality() {
+  try {
+    const pc = mediaCall && mediaCall.peerConnection;
+    if (!pc || !pc.getSenders) return;
+    pc.getSenders().forEach(sender => {
+      try {
+        if (!sender.track || sender.track.kind !== 'video') return;
+        const params = sender.getParameters ? sender.getParameters() : null;
+        if (!params) return;
+        params.degradationPreference = 'maintain-resolution';
+        if (!params.encodings || !params.encodings.length) params.encodings = [{}];
+        params.encodings.forEach(enc => {
+          enc.maxBitrate = 5000000; // 5 Mbps ceiling for 1080p30
+          enc.maxFramerate = 30;
+          enc.scaleResolutionDownBy = 1;
+          enc.priority = 'high';
+          enc.networkPriority = 'high';
+        });
+        const r = sender.setParameters(params);
+        if (r && r.catch) r.catch(() => {});
+      } catch(e) {}
+    });
+  } catch(e) {}
+}
 function wireMediaCall(call) {
+  tuneCallVideoQuality();
+  try {
+    const pc = call.peerConnection;
+    if (pc) {
+      const retune = () => tuneCallVideoQuality();
+      pc.addEventListener('iceconnectionstatechange', retune);
+      pc.addEventListener('connectionstatechange', retune);
+      pc.addEventListener('signalingstatechange', retune);
+    }
+  } catch(e) {}
   call.on('stream', stream => {
+    tuneCallVideoQuality();
     callRemoteStream = stream;
     const audio = document.getElementById('call-remote-audio');
     audio.srcObject = stream;
