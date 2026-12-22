@@ -1225,7 +1225,7 @@ const sb = createClient(SUPABASE_URL, SUPABASE_ANON_KEY);
 // New logins store the epoch and persist/multi-device normally after that.
 // For a future one-time clear of all logins, just bump this string.
 const SESSION_EPOCH = '2026-12-21-clear-v1';
-const BUILD_VERSION = '2026-12-22-1336';
+const BUILD_VERSION = '2026-12-22-1346';
 // Pure decision, unit-tested: only a session carrying the current epoch
 // may auto-login; missing/mismatched epoch (old login) is cleared.
 function sessionEpochValid(savedUser, epoch) {
@@ -1263,9 +1263,9 @@ let logoutCountdownInterval = null;
 let inactivityCheckInterval = null;
 let lastActivityAt = 0;
 let lastTimerResetAt = 0;
-// Idle limit: Leaf 12 hours, Sleep 1 hour.
+// Idle limit: 1 hour for both Leaf and Sleep.
 function inactivityLimitFor(username) {
-  return username === 'Leaf' ? 12 * 60 * 60 * 1000 : 60 * 60 * 1000;
+  return 60 * 60 * 1000;
 }
 function inactivityLimit() {
   return inactivityLimitFor(currentUser && currentUser.username);
@@ -1273,7 +1273,7 @@ function inactivityLimit() {
 const WARNING_BEFORE = 60 * 1000; // show warning 60s before logout
 
 // Login persistence: ONLY Leaf stays logged in across reopen (localStorage
-// + last-activity, 12h idle limit). Sleep is sessionStorage-only: closing
+// + last-activity, 1h idle limit). Sleep is sessionStorage-only: closing
 // the app/browser clears it, so Sleep logs in fresh on every reopen.
 const DIARY_USER_KEY = 'diary_user';
 const DIARY_ACTIVITY_KEY = 'diary_last_activity';
