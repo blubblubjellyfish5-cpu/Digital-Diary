@@ -1225,7 +1225,7 @@ const sb = createClient(SUPABASE_URL, SUPABASE_ANON_KEY);
 // New logins store the epoch and persist/multi-device normally after that.
 // For a future one-time clear of all logins, just bump this string.
 const SESSION_EPOCH = '2026-12-21-clear-v1';
-const BUILD_VERSION = '2026-12-22-1346';
+const BUILD_VERSION = '2026-12-22-1513';
 // Pure decision, unit-tested: only a session carrying the current epoch
 // may auto-login; missing/mismatched epoch (old login) is cleared.
 function sessionEpochValid(savedUser, epoch) {
@@ -1437,6 +1437,7 @@ function logout() {
   if (typeof diaryPeer !== 'undefined' && diaryPeer) {
     try { diaryPeer.destroy(); } catch(e) {}
     diaryPeer = null; diaryPeerReady = false;
+    if (typeof callSetupForUser !== 'undefined') callSetupForUser = null;
   }
   clearInactivityTimers(true);
   if (currentUser && currentUser.username === 'Leaf') {
@@ -4245,6 +4246,8 @@ async function removeChatWallpaper() {
 // ---------- Voice + video call (PeerJS / WebRTC, no PIN: identity from login) ----------
 let diaryPeer = null, diaryPeerReady = false, myPeerId = null, otherPeerId = null;
 let callPresenceTimer = null, callPresencePath = null, callPresenceListenersOn = false;
+let callPresenceLastActivityAt = 0; // this device last touched/focused
+let callSetupInFlight = false, callSetupForUser = null;
 let callPeerBase = null, callPeerUserHash = null, callPresenceLastAt = 0;
 let mediaCall = null, dataConn = null, incomingMediaCall = null, callStream = null;
 let callTimerInt = null, callStartedAt = 0, callMuted = false, callState = 'idle'; // idle|calling|ringing|connected|not-here|ending
@@ -4287,7 +4290,7 @@ function parseCallPresence(text, now) {
     const ts = Number(data.ts);
     if (!isFinite(ts)) return null;
     const age = (now == null ? Date.now() : now) - ts;
-    if (age < -60000 || age > 60000) return null; // stale (or clock-skewed) = not here
+    if (age < -60000 || age > 300000) return null; // stale (or clock-skewed) = not here
     return { peerId: data.peerId, ts };
   } catch(e) { return null; }
 }
@@ -4299,7 +4302,7 @@ async function publishCallPresence(force) {
   if (document.visibilityState === 'hidden') return; // background tabs must not steal calls
   if (!force && Date.now() - callPresenceLastAt < 4000) return; // tap-spam guard
   callPresenceLastAt = Date.now();
-  const body = new Blob([JSON.stringify({ peerId: myPeerId, ts: Date.now() })], { type: 'text/plain' });
+  const body = new Blob([JSON.stringify({ peerId: myPeerId, ts: Date.now(), act: callPresenceLastActivityAt })], { type: 'text/plain' });
   try {
     const { error } = await sb.storage.from('chat-photos')
       .upload(callPresencePath, body, { contentType: 'text/plain', upsert: true });
@@ -4312,18 +4315,30 @@ async function publishCallPresence(force) {
     } catch(e2) { /* presence is best-effort; next heartbeat retries */ }
   }
 }
+function markCallDeviceActive(force) {
+  callPresenceLastActivityAt = Date.now();
+  publishCallPresence(!!force);
+}
 function startCallPresence() {
   stopCallPresence();
-  publishCallPresence(true);
-  callPresenceTimer = setInterval(publishCallPresence, 20000);
+  markCallDeviceActive(true); // login/open = this device is the active one
+  // Heartbeat ONLY while this device was recently used. Before, every
+  // visible device rewrote presence every 20s, so the last random writer
+  // (not the most recently used device) got the call -> ringing a stale
+  // device and VC "na ho rahi". Now an idle device stops claiming calls.
+  callPresenceTimer = setInterval(() => {
+    if (Date.now() - callPresenceLastActivityAt < 45000) publishCallPresence(false);
+  }, 15000);
   if (!callPresenceListenersOn) {
     callPresenceListenersOn = true;
     // Whichever device was touched/focused last claims incoming calls.
-    window.addEventListener('focus', () => publishCallPresence(true));
+    window.addEventListener('focus', () => markCallDeviceActive(true));
     document.addEventListener('visibilitychange', () => {
-      if (document.visibilityState === 'visible') publishCallPresence(true);
+      if (document.visibilityState === 'visible') markCallDeviceActive(true);
     });
-    document.addEventListener('pointerdown', () => publishCallPresence(false), { passive: true });
+    document.addEventListener('pointerdown', () => markCallDeviceActive(false), { passive: true });
+    document.addEventListener('keydown', () => markCallDeviceActive(false), { passive: true });
+    document.addEventListener('touchstart', () => markCallDeviceActive(false), { passive: true });
   }
 }
 function stopCallPresence() {
@@ -4365,11 +4380,17 @@ async function setupDiaryCall() {
   updateIgChatHeader();
   const other = otherDiaryUser();
   if (!other || typeof Peer === 'undefined') return;
+  if (callSetupInFlight) return;
+  if (diaryPeer && callSetupForUser === currentUser.username) return; // already set up
+  callSetupInFlight = true;
+  callSetupForUser = currentUser.username;
+  try {
   const pair = [currentUser.username, other.username].sort().join('|');
   callPeerBase = 'diarycall-' + (await shaHex('digital-diary:' + pair)).slice(0, 28);
   callPeerUserHash = (await shaHex(currentUser.username)).slice(0, 8);
   callPresencePath = 'presence/' + (await shaHex(currentUser.username)).slice(0, 16) + '.txt';
   createDiaryPeer(2);
+  } finally { callSetupInFlight = false; }
 }
 function wireDataConn(conn) {
   conn.on('open', () => {
@@ -4448,10 +4469,23 @@ async function acquireCallCameraTrack(facing, exact) {
 }
 async function getCallMedia(video) {
   stopCallMic(); // fresh tracks every call; nothing left running from before
-  callStream = await navigator.mediaDevices.getUserMedia({
-    audio: { echoCancellation: true, noiseSuppression: true, autoGainControl: true },
-    video: video ? callVideoConstraints(callFacingMode, false) : false
-  });
+  const audio = { echoCancellation: true, noiseSuppression: true, autoGainControl: true };
+  try {
+    callStream = await navigator.mediaDevices.getUserMedia({
+      audio, video: video ? callVideoConstraints(callFacingMode, false) : false
+    });
+  } catch(e) {
+    if (!video) throw e;
+    // Camera rejected 1080p constraints on this device: step down instead
+    // of failing the whole video call.
+    try {
+      callStream = await navigator.mediaDevices.getUserMedia({
+        audio, video: { facingMode: callFacingMode, width: { ideal: 1280 }, height: { ideal: 720 } }
+      });
+    } catch(e2) {
+      callStream = await navigator.mediaDevices.getUserMedia({ audio, video: true });
+    }
+  }
   callStream.getVideoTracks().forEach(t => { try { t.contentHint = 'motion'; } catch(e) {} });
   callCameraOn = !!video;
   updateCallVideoUI();
@@ -4794,7 +4828,11 @@ async function startDiaryCall(type) {
     if (callState !== 'calling') { stopCallMic(); return; }
     if (!diaryPeerReady) { showCallNotHere(); return; }
   }
-  const presence = await fetchOtherCallPresence();
+  let presence = await fetchOtherCallPresence();
+  if (!presence && callState === 'calling') {
+    await new Promise(r => setTimeout(r, 1500)); // fresh device may just be publishing
+    presence = await fetchOtherCallPresence();
+  }
   if (callState !== 'calling') { stopCallMic(); return; }
   if (!presence) { showCallNotHere(); return; }
   if (otherPeerId !== presence.peerId && dataConn) {
