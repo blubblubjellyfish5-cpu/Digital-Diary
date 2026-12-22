@@ -1227,7 +1227,7 @@ const sb = createClient(SUPABASE_URL, SUPABASE_ANON_KEY);
 // New logins store the epoch and persist/multi-device normally after that.
 // For a future one-time clear of all logins, just bump this string.
 const SESSION_EPOCH = '2026-12-21-clear-v1';
-const BUILD_VERSION = '2026-12-22-1227';
+const BUILD_VERSION = '2026-12-22-1229';
 // Pure decision, unit-tested: only a session carrying the current epoch
 // may auto-login; missing/mismatched epoch (old login) is cleared.
 function sessionEpochValid(savedUser, epoch) {
@@ -4456,12 +4456,49 @@ async function acquireCallCameraTrack(facing, exact) {
   if (!track) throw new Error('No camera track');
   return track;
 }
+// Web-only Bluetooth routing (22 Dec 2026): Android Chrome exposes no
+// output-device picker (no setSinkId/selectAudioOutput), so call audio
+// follows the system route. Opening the Bluetooth headset as the mic input
+// forces the HFP/SCO two-way link, which is what puts the other person's
+// voice in the earbuds; the built-in mic leaves output on speaker/A2DP.
+function isBluetoothInputLabel(label) {
+  return /bluetooth|earbud|airpod|headset|hands.?free|headphone|earphone|wireless|\bbt\b|sco|hfp/i
+    .test(String(label || ''));
+}
+function pickBluetoothInput(devices) {
+  const ins = (devices || []).filter(d => d && d.kind === 'audioinput' && d.deviceId &&
+    d.deviceId !== 'default' && d.deviceId !== 'communications');
+  return ins.find(d => isBluetoothInputLabel(d.label)) || null;
+}
+async function preferBluetoothMic(stream) {
+  // Best-effort: any failure keeps the original stream untouched.
+  try {
+    if (!stream || !navigator.mediaDevices || !navigator.mediaDevices.enumerateDevices) return stream;
+    const devices = await navigator.mediaDevices.enumerateDevices();
+    const bt = pickBluetoothInput(devices);
+    if (!bt) return stream;
+    const cur = stream.getAudioTracks()[0];
+    const curId = cur && cur.getSettings ? cur.getSettings().deviceId : null;
+    if (cur && (curId === bt.deviceId || (cur.label && bt.label && cur.label === bt.label))) return stream;
+    const btStream = await navigator.mediaDevices.getUserMedia({
+      audio: { deviceId: { exact: bt.deviceId },
+        echoCancellation: true, noiseSuppression: true, autoGainControl: true },
+      video: false
+    });
+    const btTrack = btStream.getAudioTracks()[0];
+    if (!btTrack) { btStream.getTracks().forEach(t => { try { t.stop(); } catch(e) {} }); return stream; }
+    const merged = new MediaStream([btTrack].concat(stream.getVideoTracks()));
+    if (cur) { try { cur.stop(); } catch(e) {} }
+    return merged;
+  } catch(e) { return stream; }
+}
 async function getCallMedia(video) {
   stopCallMic(); // fresh tracks every call; nothing left running from before
-  callStream = await navigator.mediaDevices.getUserMedia({
+  const stream = await navigator.mediaDevices.getUserMedia({
     audio: { echoCancellation: true, noiseSuppression: true, autoGainControl: true },
     video: video ? callVideoConstraints(callFacingMode, false) : false
   });
+  callStream = await preferBluetoothMic(stream);
   callCameraOn = !!video;
   updateCallVideoUI();
   return callStream;
